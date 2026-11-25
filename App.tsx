@@ -287,6 +287,88 @@ const App: React.FC = () => {
     }
   };
 
+  const syncProjectInsuranceAndTotals = async (projectId: string) => {
+    // 1. Fetch all current expenses for this project
+    const { data: allExpenses, error: expError } = await supabase
+      .from('cva_expenses')
+      .select('*')
+      .eq('projectId', projectId);
+
+    if (expError) throw expError;
+    const expList = allExpenses || [];
+
+    // 2. Sum Staff Hour expenses
+    const staffHourExpenses = expList.filter((e: any) => e.category === 'Staff Hour');
+    const totalStaffHours = staffHourExpenses.reduce((sum: number, e: any) => sum + parseFloat(e.amount || 0), 0);
+    const expectedInsurance = Math.round(totalStaffHours * 0.10 * 100) / 100;
+
+    // 3. Find existing Insurance expenses
+    const insuranceExpenses = expList.filter((e: any) => e.category === 'Insurance');
+
+    if (expectedInsurance > 0) {
+      if (insuranceExpenses.length === 0) {
+        // Create new auto Insurance expense
+        const newInsuranceExp = {
+          id: Math.random().toString(36).substring(2, 9),
+          projectId: projectId,
+          category: 'Insurance',
+          amount: expectedInsurance,
+          note: 'Auto 10% Staff Hours Insurance',
+          date: new Date().toISOString().split('T')[0]
+        };
+        const { error: insInsertErr } = await supabase.from('cva_expenses').insert([newInsuranceExp]);
+        if (insInsertErr) throw insInsertErr;
+      } else {
+        // Update primary insurance record and delete any extra duplicates
+        const primaryInsurance = insuranceExpenses[0];
+        const { error: insUpdErr } = await supabase
+          .from('cva_expenses')
+          .update({
+            amount: expectedInsurance,
+            note: primaryInsurance.note || 'Auto 10% Staff Hours Insurance'
+          })
+          .eq('id', primaryInsurance.id);
+        if (insUpdErr) throw insUpdErr;
+
+        if (insuranceExpenses.length > 1) {
+          const duplicateIds = insuranceExpenses.slice(1).map((e: any) => e.id);
+          await supabase.from('cva_expenses').delete().in('id', duplicateIds);
+        }
+      }
+    } else {
+      // If 0 staff hours, remove any insurance records
+      if (insuranceExpenses.length > 0) {
+        const insIds = insuranceExpenses.map((e: any) => e.id);
+        await supabase.from('cva_expenses').delete().in('id', insIds);
+      }
+    }
+
+    // 4. Recalculate project totalExpenses and profit from DB
+    const { data: finalExpenses } = await supabase
+      .from('cva_expenses')
+      .select('amount')
+      .eq('projectId', projectId);
+
+    const recalculatedTotalExpenses = (finalExpenses || []).reduce(
+      (sum: number, e: any) => sum + parseFloat(e.amount || 0),
+      0
+    );
+
+    const { data: projData } = await supabase
+      .from('cva_projects')
+      .select('totalAmount')
+      .eq('id', projectId)
+      .single();
+
+    const totalAmt = projData ? parseFloat(projData.totalAmount || 0) : 0;
+    const newProfit = totalAmt - recalculatedTotalExpenses;
+
+    await supabase.from('cva_projects').update({
+      totalExpenses: recalculatedTotalExpenses,
+      profit: newProfit
+    }).eq('id', projectId);
+  };
+
   const handleAddExpense = async (projectId: string, expenseData: { category: ExpenseCategory, amount: number, note: string }) => {
     setIsSyncing(true);
     const project = projects.find(p => p.id === projectId);
@@ -304,16 +386,8 @@ const App: React.FC = () => {
       const { error: expError } = await supabase.from('cva_expenses').insert([newExpense]);
       if (expError) throw expError;
 
-      // 2. Update Project Totals
-      const newTotalExpenses = project.totalExpenses + expenseData.amount;
-      const newProfit = project.totalAmount - newTotalExpenses;
-
-      const { error: projError } = await supabase.from('cva_projects').update({
-        totalExpenses: newTotalExpenses,
-        profit: newProfit
-      }).eq('id', projectId);
-
-      if (projError) throw projError;
+      // 2. Automatically sync Insurance (10% of Staff Hours) and update Project Totals
+      await syncProjectInsuranceAndTotals(projectId);
 
       await fetchData();
 
@@ -343,16 +417,8 @@ const App: React.FC = () => {
 
       if (expError) throw expError;
 
-      // Recalculate totalExpenses and profit for the project
-      const { data: projExpenses } = await supabase.from('cva_expenses').select('amount').eq('projectId', projectId);
-      const newTotalExpenses = (projExpenses || []).reduce((sum: number, e: any) => sum + parseFloat(e.amount || 0), 0);
-      const project = projects.find(p => p.id === projectId);
-      const newProfit = (project ? project.totalAmount : 0) - newTotalExpenses;
-
-      await supabase.from('cva_projects').update({
-        totalExpenses: newTotalExpenses,
-        profit: newProfit
-      }).eq('id', projectId);
+      // Automatically sync Insurance (10% of Staff Hours) and update Project Totals
+      await syncProjectInsuranceAndTotals(projectId);
 
       await fetchData();
     } catch (err: any) {
@@ -373,16 +439,8 @@ const App: React.FC = () => {
 
       if (expError) throw expError;
 
-      // Recalculate totalExpenses and profit for the project
-      const { data: projExpenses } = await supabase.from('cva_expenses').select('amount').eq('projectId', projectId);
-      const newTotalExpenses = (projExpenses || []).reduce((sum: number, e: any) => sum + parseFloat(e.amount || 0), 0);
-      const project = projects.find(p => p.id === projectId);
-      const newProfit = (project ? project.totalAmount : 0) - newTotalExpenses;
-
-      await supabase.from('cva_projects').update({
-        totalExpenses: newTotalExpenses,
-        profit: newProfit
-      }).eq('id', projectId);
+      // Automatically sync Insurance (10% of Staff Hours) and update Project Totals
+      await syncProjectInsuranceAndTotals(projectId);
 
       await fetchData();
     } catch (err: any) {

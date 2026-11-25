@@ -94,6 +94,10 @@ const PendingProjects: React.FC<PendingProjectsProps> = ({
   }, [projects]);
 
   const handleOpenEditExpense = (projectId: string, exp: Expense) => {
+    if (exp.category === 'Insurance') {
+      alert("Insurance is automatically calculated as 10% of Staff Hours. To adjust Insurance, please edit your Staff Hour expenses.");
+      return;
+    }
     setEditExpenseModal({
       show: true,
       projectId,
@@ -303,7 +307,7 @@ const PendingProjects: React.FC<PendingProjectsProps> = ({
                   value={editExpenseModal.category}
                   onChange={(e) => setEditExpenseModal(prev => ({ ...prev, category: e.target.value as ExpenseCategory }))}
                 >
-                  {(['Staff Hour', 'Insurance', 'Gas/Fuel', 'Tools', 'Equipment', 'Materials', 'Miscellaneous'] as ExpenseCategory[]).map(cat => <option key={cat} value={cat}>{cat}</option>)}
+                  {(['Staff Hour', 'Gas/Fuel', 'Tools', 'Equipment', 'Materials', 'Miscellaneous'] as ExpenseCategory[]).map(cat => <option key={cat} value={cat}>{cat}</option>)}
                 </select>
               </div>
 
@@ -490,7 +494,9 @@ const PendingProjects: React.FC<PendingProjectsProps> = ({
                   <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
                     {expensesByCategory.map(cat => (
                       <div key={cat.category} className="bg-orange-50 p-4 rounded-2xl border border-orange-100">
-                        <p className="text-[8px] font-black uppercase text-orange-400 tracking-widest mb-1">{cat.category}</p>
+                        <p className="text-[8px] font-black uppercase text-orange-400 tracking-widest mb-1">
+                          {cat.category === 'Insurance' ? 'Insurance (Auto 10%)' : cat.category}
+                        </p>
                         <p className="text-lg font-black text-orange-600">${cat.amount.toLocaleString()}</p>
                       </div>
                     ))}
@@ -508,22 +514,30 @@ const PendingProjects: React.FC<PendingProjectsProps> = ({
                         </div>
                         <div className="flex items-center gap-2.5 flex-shrink-0">
                           <p className="font-black text-xs text-orange-600">-${exp.amount.toLocaleString()}</p>
-                          <button
-                            onClick={() => handleOpenEditExpense(p.id, exp)}
-                            className="px-2.5 py-1.5 text-slate-500 hover:text-cyan-600 hover:bg-cyan-50 rounded-lg transition-all border border-slate-200 hover:border-cyan-200 cursor-pointer flex items-center gap-1 text-[10px] font-black uppercase"
-                            title="Edit Expense"
-                          >
-                            <Edit2 className="w-3 h-3" />
-                            <span>Edit</span>
-                          </button>
-                          {onDeleteExpense && (
-                            <button
-                              onClick={() => handleDeleteExpenseClick(p.id, exp.id)}
-                              className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all border border-slate-200 hover:border-red-200 cursor-pointer"
-                              title="Delete Expense"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
+                          {exp.category === 'Insurance' ? (
+                            <span className="px-2.5 py-1 bg-cyan-100 text-cyan-800 rounded-lg text-[9px] font-black uppercase tracking-wider border border-cyan-200">
+                              Auto 10% Staff
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                onClick={() => handleOpenEditExpense(p.id, exp)}
+                                className="px-2.5 py-1.5 text-slate-500 hover:text-cyan-600 hover:bg-cyan-50 rounded-lg transition-all border border-slate-200 hover:border-cyan-200 cursor-pointer flex items-center gap-1 text-[10px] font-black uppercase"
+                                title="Edit Expense"
+                              >
+                                <Edit2 className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                              {onDeleteExpense && (
+                                <button
+                                  onClick={() => handleDeleteExpenseClick(p.id, exp.id)}
+                                  className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all border border-slate-200 hover:border-red-200 cursor-pointer"
+                                  title="Delete Expense"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </>
                           )}
                         </div>
                       </div>
