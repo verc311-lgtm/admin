@@ -136,8 +136,59 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({ activeDivision, onDivis
         }
         if (div === 'fencing') {
             setCurrentType('Fence');
+            if (scopeOfWork && scopeOfWork.trim().length > 0) {
+                let updated = scopeOfWork
+                    .replace(/Coastal VA Marine Construction LLC/gi, 'Coastal VA Fencing')
+                    .replace(/Coastal VA Marine Construction/gi, 'Coastal VA Fencing')
+                    .replace(/\(?Commonwealth of Virginia (?:DPOR )?Class A Contractor Lic #2705188660,?\s*100% Fully Licensed & Insured\)?/gi, '(100% Fully Insured)')
+                    .replace(/\(?VA Class A Lic #2705188660 • 100% Fully Insured\)?/gi, '(100% Fully Insured)')
+                    .replace(/Class A Lic #2705188660/gi, '100% Fully Insured')
+                    .replace(/Lic #2705188660/gi, '');
+                const fencingExclusions = "STANDARD EXCLUSIONS:\n- Permits, Property Surveys, and HOA Approvals\n- Underground Utilities and Obstructions\n- Site Preparation and Landscaping\n- Existing Fence Removal and Disposal\n- Unforeseen Site Conditions and Additional Work";
+                if (updated.includes("STANDARD EXCLUSIONS:")) {
+                    const parts = updated.split(/STANDARD EXCLUSIONS:/i);
+                    if (!parts[1].includes("Permits, Property Surveys, and HOA Approvals")) {
+                        updated = parts[0].trimEnd() + "\n\n" + fencingExclusions;
+                    }
+                }
+                setScopeOfWork(updated);
+            }
         } else if (currentType === 'Fence') {
             setCurrentType(DEFAULT_PROJECT_TYPES[0]);
+        }
+    };
+
+    // Handle switching document type (Proposal vs Contract) and auto-updating scope wording
+    const handleDocTypeChange = (newDocType: 'proposal' | 'contract') => {
+        setDocType(newDocType);
+        if (scopeOfWork && scopeOfWork.trim().length > 0) {
+            let updated = scopeOfWork;
+            if (newDocType === 'contract') {
+                updated = updated
+                    .replace(/^PROJECT:\s*(.+?)(?:\s+PROPOSAL)(.*?)$/im, 'PROJECT: $1 CONTRACT & AGREEMENT$2')
+                    .replace(/^SCOPE OF WORK:/im, 'CONTRACT AGREEMENT & SCOPE OF WORK:')
+                    .replace(/(?:^|\n)\s*(?:OPTION\s+(\d+)|\b(\d+))\s*[-.:]\s*/gim, (match, p1, p2) => `\nSECTION ${p1 || p2} - `)
+                    .replace(/(?:is pleased to present|hereby presents|presents)\s+(?:this\s+)?proposal\s+(?:for)?/gi, 'enters into this agreement and contract for ')
+                    .replace(/is pleased to present this proposal/gi, 'enters into this contract agreement')
+                    .replace(/this proposal/gi, 'this contract agreement')
+                    .replace(/our proposal/gi, 'our contract agreement');
+                if (projectTitle && projectTitle.toUpperCase().includes('PROPOSAL')) {
+                    setProjectTitle(projectTitle.replace(/PROPOSAL/gi, 'CONTRACT & AGREEMENT'));
+                }
+            } else {
+                updated = updated
+                    .replace(/^PROJECT:\s*(.+?)(?:\s+CONTRACT\s*&\s*AGREEMENT|\s+CONTRACT)(.*?)$/im, 'PROJECT: $1 PROPOSAL$2')
+                    .replace(/^CONTRACT AGREEMENT & SCOPE OF WORK:/im, 'SCOPE OF WORK:')
+                    .replace(/(?:^|\n)\s*SECTION\s+(\d+)\s*[-.:]\s*/gim, (match, p1) => `\n${p1} - `)
+                    .replace(/enters into this agreement and contract for\s*/gi, 'is pleased to present this proposal for ')
+                    .replace(/enters into this contract agreement/gi, 'is pleased to present this proposal')
+                    .replace(/this contract agreement/gi, 'this proposal')
+                    .replace(/our contract agreement/gi, 'our proposal');
+                if (projectTitle && projectTitle.toUpperCase().includes('CONTRACT')) {
+                    setProjectTitle(projectTitle.replace(/CONTRACT(?:\s*&\s*AGREEMENT)?/gi, 'PROPOSAL'));
+                }
+            }
+            setScopeOfWork(updated);
         }
     };
 
@@ -1000,10 +1051,11 @@ Return ONLY a valid JSON object matching this schema:
     };
 
     // PDF Generation - Premium Modern Formal Design (Supports Proposal, Contract & Fencing)
-    const generatePDF = (overrideDocType?: 'proposal' | 'contract' | 'fencing') => {
+    const generatePDF = (overrideDocType?: 'proposal' | 'contract' | 'fencing', overrideDivision?: 'marine' | 'fencing') => {
         const activeDocType = overrideDocType || docType;
+        const activeDivisionMode = overrideDivision || selectedDivision;
         const isContract = activeDocType === 'contract';
-        const isFencing = activeDocType === 'fencing';
+        const isFencing = activeDivisionMode === 'fencing' || activeDocType === 'fencing';
 
         const doc = new jsPDF({ format: 'letter', unit: 'mm' });
         const width = doc.internal.pageSize.getWidth();
@@ -1018,14 +1070,15 @@ Return ONLY a valid JSON object matching this schema:
         const LABEL: [number, number, number] = [148, 163, 184];
         const LINE: [number, number, number] = [226, 232, 240];
         const ACCENT_GREEN: [number, number, number] = [16, 185, 129];
+        const accentColor: [number, number, number] = isFencing ? ACCENT_GREEN : CYAN;
 
         // ── Draws compact header band ──
         const drawHeader = () => {
             // Dark navy band
             doc.setFillColor(NAVY[0], NAVY[1], NAVY[2]);
             doc.rect(0, 0, width, 32, 'F');
-            // Cyan accent strip at bottom of band
-            doc.setFillColor(CYAN[0], CYAN[1], CYAN[2]);
+            // Accent strip at bottom of band: Emerald for Fencing, Cyan for Marine
+            doc.setFillColor(accentColor[0], accentColor[1], accentColor[2]);
             doc.rect(0, 32, width, 1.2, 'F');
 
             doc.setFont("helvetica", "bold");
@@ -1050,20 +1103,24 @@ Return ONLY a valid JSON object matching this schema:
             // License & Insured tag under date on right (bottom line)
             doc.setFont("helvetica", "bold");
             doc.setFontSize(7.5);
-            doc.setTextColor(CYAN[0], CYAN[1], CYAN[2]);
+            doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
             doc.text(licenseText, rightEdge, 22, { align: 'right' });
 
             // Document Subtitle on left (bottom line)
             doc.setFont("helvetica", "normal");
             doc.setFontSize(8);
-            doc.setTextColor(CYAN[0], CYAN[1], CYAN[2]);
+            doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
 
             // Ensure at least 10mm clear margin between left subtitle and right license tag
             const maxSubWidth = Math.max(30, licenseStartX - margin - 10);
-            const prefix = isContract ? "CONTRACT" : (isFencing ? "FENCING PROPOSAL" : "PROPOSAL");
+            const prefix = isContract 
+                ? (isFencing ? "FENCING CONTRACT" : "CONTRACT") 
+                : (isFencing ? "FENCING PROPOSAL" : "PROPOSAL");
             const fullSub = projectTitle.trim()
                 ? `${prefix} • ${projectTitle.trim().toUpperCase()}`
-                : (isContract ? "CONSTRUCTION CONTRACT & AGREEMENT" : (isFencing ? "FENCING INSTALLATION PROPOSAL" : "CONSTRUCTION PROPOSAL"));
+                : (isContract 
+                    ? (isFencing ? "FENCING INSTALLATION CONTRACT & AGREEMENT" : "CONSTRUCTION CONTRACT & AGREEMENT") 
+                    : (isFencing ? "FENCING INSTALLATION PROPOSAL" : "CONSTRUCTION PROPOSAL"));
 
             let subText = fullSub;
             if (doc.getTextWidth(subText) > maxSubWidth) {
@@ -1087,7 +1144,9 @@ Return ONLY a valid JSON object matching this schema:
             doc.setFontSize(7);
             doc.setTextColor(LABEL[0], LABEL[1], LABEL[2]);
             const footerText = isFencing
-                ? "Coastal VA Fencing  •  100% Fully Insured  •  Chesapeake, VA"
+                ? (isContract
+                    ? "Coastal VA Fencing  •  Fencing Contract & Agreement  •  100% Fully Insured  •  Chesapeake, VA"
+                    : "Coastal VA Fencing  •  100% Fully Insured  •  Chesapeake, VA")
                 : (isContract
                     ? "Coastal VA Marine Construction LLC  •  Construction Contract  •  VA Class A Lic #2705188660  •  100% Fully Licensed & Insured"
                     : "Coastal VA Marine Construction  •  VA Class A Lic #2705188660  •  100% Fully Licensed & Insured  •  Chesapeake, VA");
@@ -1127,7 +1186,7 @@ Return ONLY a valid JSON object matching this schema:
         if (projectTitle.trim()) {
             doc.setFont("helvetica", "bold");
             doc.setFontSize(9.5);
-            doc.setTextColor(CYAN[0], CYAN[1], CYAN[2]);
+            doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
             const titleLines = doc.splitTextToSize(`PROJECT: ${projectTitle.trim().toUpperCase()}`, 92);
             doc.text(titleLines, margin, y + 1);
             y += (titleLines.length * 4.2) + 2;
@@ -1147,8 +1206,8 @@ Return ONLY a valid JSON object matching this schema:
         doc.setLineWidth(0.4);
         doc.roundedRect(cardX, cardY, cardW, cardH, 2, 2, 'FD');
 
-        // Cyan top indicator bar inside card
-        doc.setFillColor(CYAN[0], CYAN[1], CYAN[2]);
+        // Top indicator bar inside card: Emerald for Fencing, Cyan for Marine
+        doc.setFillColor(accentColor[0], accentColor[1], accentColor[2]);
         doc.roundedRect(cardX, cardY, cardW, 1.2, 1, 1, 'F');
 
         if (isFencing) {
@@ -1222,11 +1281,7 @@ Return ONLY a valid JSON object matching this schema:
         doc.text(scopeHeading, margin, y);
         y += 3;
         // Underline for section heading: Emerald for Fencing, Cyan for Marine
-        if (isFencing) {
-            doc.setDrawColor(ACCENT_GREEN[0], ACCENT_GREEN[1], ACCENT_GREEN[2]);
-        } else {
-            doc.setDrawColor(CYAN[0], CYAN[1], CYAN[2]);
-        }
+        doc.setDrawColor(accentColor[0], accentColor[1], accentColor[2]);
         doc.setLineWidth(0.6);
         doc.line(margin, y, margin + (isContract ? (isFencing ? 85 : 78) : (isFencing ? 74 : 60)), y);
         doc.setLineWidth(0.2);
@@ -1238,11 +1293,21 @@ Return ONLY a valid JSON object matching this schema:
 
         let displayScope = isContract
             ? (scopeOfWork || '')
-                .replace(/\bOPTION\s+(\d+)\s*[-:]*\s*/gi, 'SECTION $1 - ')
+                .replace(/^PROJECT:\s*(.+?)(?:\s+PROPOSAL)(.*?)$/im, 'PROJECT: $1 CONTRACT & AGREEMENT$2')
                 .replace(/^SCOPE OF WORK:/im, 'CONTRACT AGREEMENT & SCOPE OF WORK:')
+                .replace(/(?:^|\n)\s*(?:OPTION\s+(\d+)|\b(\d+))\s*[-.:]\s*/gim, (match, p1, p2) => `\nSECTION ${p1 || p2} - `)
+                .replace(/(?:is pleased to present|hereby presents|presents)\s+(?:this\s+)?proposal\s+(?:for)?/gi, 'enters into this agreement and contract for ')
+                .replace(/is pleased to present this proposal/gi, 'enters into this contract agreement')
+                .replace(/this proposal/gi, 'this contract agreement')
+                .replace(/our proposal/gi, 'our contract agreement')
             : (scopeOfWork || '')
-                .replace(/\b(?:OPTION|SECTION)\s+(\d+)\s*[-:]*\s*/gi, '$1 - ')
-                .replace(/^CONTRACT AGREEMENT & SCOPE OF WORK:/im, 'SCOPE OF WORK:');
+                .replace(/^PROJECT:\s*(.+?)(?:\s+CONTRACT\s*&\s*AGREEMENT|\s+CONTRACT)(.*?)$/im, 'PROJECT: $1 PROPOSAL$2')
+                .replace(/^CONTRACT AGREEMENT & SCOPE OF WORK:/im, 'SCOPE OF WORK:')
+                .replace(/(?:^|\n)\s*SECTION\s+(\d+)\s*[-.:]\s*/gim, (match, p1) => `\n${p1} - `)
+                .replace(/enters into this agreement and contract for\s*/gi, 'is pleased to present this proposal for ')
+                .replace(/enters into this contract agreement/gi, 'is pleased to present this proposal')
+                .replace(/this contract agreement/gi, 'this proposal')
+                .replace(/our contract agreement/gi, 'our proposal');
 
         if (isFencing) {
             // Clean out any accidental marine company names or licenses if present in scopeOfWork
@@ -1303,11 +1368,7 @@ Return ONLY a valid JSON object matching this schema:
             doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
             doc.text(isFencing ? "FENCING CONTRACT TERMS & AGREEMENT" : "CONTRACT TERMS & AGREEMENT", width / 2, y, { align: 'center' });
             y += 4;
-            if (isFencing) {
-                doc.setDrawColor(ACCENT_GREEN[0], ACCENT_GREEN[1], ACCENT_GREEN[2]);
-            } else {
-                doc.setDrawColor(CYAN[0], CYAN[1], CYAN[2]);
-            }
+            doc.setDrawColor(accentColor[0], accentColor[1], accentColor[2]);
             doc.setLineWidth(0.6);
             doc.line(width / 2 - 40, y, width / 2 + 40, y);
             doc.setLineWidth(0.2);
@@ -1522,7 +1583,7 @@ Return ONLY a valid JSON object matching this schema:
             doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
             doc.text("INVESTMENT SUMMARY", width / 2, y, { align: 'center' });
             y += 4;
-            doc.setDrawColor(CYAN[0], CYAN[1], CYAN[2]);
+            doc.setDrawColor(accentColor[0], accentColor[1], accentColor[2]);
             doc.setLineWidth(0.6);
             doc.line(width / 2 - 30, y, width / 2 + 30, y);
             doc.setLineWidth(0.2);
@@ -1670,8 +1731,8 @@ Return ONLY a valid JSON object matching this schema:
                 doc.setFillColor(NAVY[0], NAVY[1], NAVY[2]);
                 doc.roundedRect(boxX, y, boxW, boxH, 4, 4, 'F');
 
-                // Cyan accent line at top
-                doc.setFillColor(CYAN[0], CYAN[1], CYAN[2]);
+                // Accent line at top
+                doc.setFillColor(accentColor[0], accentColor[1], accentColor[2]);
                 doc.roundedRect(boxX, y, boxW, 2, 4, 4, 'F');
                 // Cover bottom rounding of accent
                 doc.setFillColor(NAVY[0], NAVY[1], NAVY[2]);
@@ -1680,7 +1741,7 @@ Return ONLY a valid JSON object matching this schema:
                 // Label
                 doc.setFont("helvetica", "bold");
                 doc.setFontSize(8);
-                doc.setTextColor(CYAN[0], CYAN[1], CYAN[2]);
+                doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
                 doc.text("TOTAL PROPOSED INVESTMENT", width / 2, y + 16, { align: 'center' });
 
                 // Amount
@@ -1754,7 +1815,7 @@ Return ONLY a valid JSON object matching this schema:
                 doc.text("PROJECT SITE PHOTOS & ATTACHMENTS", width / 2, py, { align: 'center' });
                 py += 3;
 
-                doc.setDrawColor(CYAN[0], CYAN[1], CYAN[2]);
+                doc.setDrawColor(accentColor[0], accentColor[1], accentColor[2]);
                 doc.setLineWidth(0.6);
                 doc.line(width / 2 - 35, py, width / 2 + 35, py);
                 doc.setLineWidth(0.2);
@@ -1827,7 +1888,7 @@ Return ONLY a valid JSON object matching this schema:
                     doc.text("PROJECT SITE PHOTOS & ATTACHMENTS", width / 2, py, { align: 'center' });
                     py += 3;
 
-                    doc.setDrawColor(CYAN[0], CYAN[1], CYAN[2]);
+                    doc.setDrawColor(accentColor[0], accentColor[1], accentColor[2]);
                     doc.setLineWidth(0.6);
                     doc.line(width / 2 - 35, py, width / 2 + 35, py);
                     doc.setLineWidth(0.2);
@@ -2329,7 +2390,7 @@ Return ONLY a valid JSON object matching this schema:
                             <div className="grid grid-cols-2 gap-2 bg-slate-100 p-1.5 rounded-2xl border border-slate-200">
                                 <button
                                     type="button"
-                                    onClick={() => setDocType('proposal')}
+                                    onClick={() => handleDocTypeChange('proposal')}
                                     className={`py-2.5 px-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
                                         docType === 'proposal'
                                             ? 'bg-white text-slate-800 shadow-md border border-slate-200/80 scale-[1.01]'
@@ -2341,7 +2402,7 @@ Return ONLY a valid JSON object matching this schema:
                                 </button>
                                 <button
                                     type="button"
-                                    onClick={() => setDocType('contract')}
+                                    onClick={() => handleDocTypeChange('contract')}
                                     className={`py-2.5 px-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
                                         docType === 'contract'
                                             ? (selectedDivision === 'fencing'
@@ -2443,7 +2504,7 @@ Return ONLY a valid JSON object matching this schema:
                             </h3>
                             {proposalReady && (
                                 <button 
-                                    onClick={() => generatePDF(docType)} 
+                                    onClick={() => generatePDF(docType, selectedDivision)} 
                                     className="bg-red-500 hover:bg-red-600 active:scale-95 text-white px-3.5 py-1.5 rounded-lg font-bold text-xs uppercase flex items-center gap-1.5 shadow-lg shadow-red-500/20 transition-all"
                                 >
                                     <FileText className="w-3.5 h-3.5" />
@@ -2499,7 +2560,7 @@ Return ONLY a valid JSON object matching this schema:
 
                                 <div className="space-y-2 pt-1">
                                     <button 
-                                        onClick={() => generatePDF(docType)} 
+                                        onClick={() => generatePDF(docType, selectedDivision)} 
                                         className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 active:scale-[0.99] text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg shadow-red-500/25 transition-all"
                                     >
                                         <FileText className="w-4 h-4" /> 
@@ -2516,7 +2577,7 @@ Return ONLY a valid JSON object matching this schema:
                                             {docType !== 'proposal' && (
                                                 <button
                                                     type="button"
-                                                    onClick={() => setDocType('proposal')}
+                                                    onClick={() => handleDocTypeChange('proposal')}
                                                     className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
                                                 >
                                                     {selectedDivision === 'fencing' ? 'Fencing Proposal' : 'Marine Proposal'}
@@ -2525,7 +2586,7 @@ Return ONLY a valid JSON object matching this schema:
                                             {docType !== 'contract' && (
                                                 <button
                                                     type="button"
-                                                    onClick={() => setDocType('contract')}
+                                                    onClick={() => handleDocTypeChange('contract')}
                                                     className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
                                                 >
                                                     {selectedDivision === 'fencing' ? 'Fencing Contract' : 'Marine Contract'}
@@ -2580,7 +2641,7 @@ Return ONLY a valid JSON object matching this schema:
 
                                 <div className="space-y-2 pt-1">
                                     <button 
-                                        onClick={() => generatePDF(docType)} 
+                                        onClick={() => generatePDF(docType, selectedDivision)} 
                                         disabled={scopeOfWork.trim().length < 10} 
                                         className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg transition-all"
                                     >
@@ -2598,7 +2659,7 @@ Return ONLY a valid JSON object matching this schema:
                                             {docType !== 'proposal' && (
                                                 <button
                                                     type="button"
-                                                    onClick={() => setDocType('proposal')}
+                                                    onClick={() => handleDocTypeChange('proposal')}
                                                     disabled={scopeOfWork.trim().length < 10}
                                                     className="text-cyan-600 hover:text-cyan-700 disabled:opacity-40 font-bold hover:underline cursor-pointer"
                                                 >
@@ -2608,7 +2669,7 @@ Return ONLY a valid JSON object matching this schema:
                                             {docType !== 'contract' && (
                                                 <button
                                                     type="button"
-                                                    onClick={() => setDocType('contract')}
+                                                    onClick={() => handleDocTypeChange('contract')}
                                                     disabled={scopeOfWork.trim().length < 10}
                                                     className="text-cyan-600 hover:text-cyan-700 disabled:opacity-40 font-bold hover:underline cursor-pointer"
                                                 >
