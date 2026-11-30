@@ -4,7 +4,7 @@ import { jsPDF } from 'jspdf';
 import { PricingItem, DEFAULT_CATALOG, getDefaultCatalog, calculateInteractivePrice } from '../utils/pricingCalculator';
 import { supabase } from '../src/supabaseClient';
 
-const DEFAULT_PROJECT_TYPES = ["Pier / Dock", "Floating Dock", "Bulkhead", "Boat Lift", "Rip-Rap / Erosion Control", "Other / Custom Project"];
+const DEFAULT_PROJECT_TYPES = ["Pier / Dock", "Floating Dock", "Bulkhead", "Boat Lift", "Rip-Rap / Erosion Control", "Fence", "Other / Custom Project"];
 
 interface AttachedPhoto {
     id: string;
@@ -103,8 +103,8 @@ const QuoteGenerator: React.FC = () => {
     const [isProcessingPhotos, setIsProcessingPhotos] = useState(false);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-    // Document Type: Proposal vs Contract
-    const [docType, setDocType] = useState<'proposal' | 'contract'>('proposal');
+    // Document Type: Proposal vs Contract vs Fencing
+    const [docType, setDocType] = useState<'proposal' | 'contract' | 'fencing'>('proposal');
 
     // Number to English Words Helper for Contract Documents
     const numberToEnglishWords = (amount: number): string => {
@@ -385,6 +385,9 @@ const QuoteGenerator: React.FC = () => {
             customMaterialPrice: parseFloat(customMaterialPrice) || undefined,
             customLaborPrice: parseFloat(customLaborPrice) || undefined
         }]);
+        if (currentType.toLowerCase().includes('fence') && docType === 'proposal') {
+            setDocType('fencing');
+        }
         setCurrentDimensions('');
         setCurrentDescription('');
         setCustomMaterialPrice('');
@@ -478,14 +481,20 @@ const QuoteGenerator: React.FC = () => {
         setAiEstimatedTotal(grandTotal);
         if (!scopeOfWork) {
             const isContr = docType === 'contract';
+            const isFencingDoc = docType === 'fencing';
             setScopeOfWork(
                 (projectTitle.trim() ? `PROJECT: ${projectTitle.trim().toUpperCase()}\n\n` : '') +
                 (isContr 
                     ? `CONTRACT AGREEMENT & SCOPE OF WORK:\nThis Construction Agreement is entered into between Coastal VA Marine Construction LLC (Commonwealth of Virginia DPOR Class A Contractor Lic #2705188660, 100% Fully Licensed & Insured) and ${clientName || 'Client'}. All marine construction and installation work specified below shall be performed in a professional manner according to standard marine practices and engineering specifications.\n\n`
-                    : `SCOPE OF WORK:\nCoastal VA Marine Construction (Commonwealth of Virginia Class A Contractor Lic #2705188660, 100% Fully Licensed & Insured) is pleased to present this proposal for marine construction and installation services.\n\n`
+                    : isFencingDoc
+                        ? `SCOPE OF WORK:\nCoastal VA Fencing (100% Fully Insured) is pleased to present this proposal for professional fencing installation services.\n\n`
+                        : `SCOPE OF WORK:\nCoastal VA Marine Construction (Commonwealth of Virginia Class A Contractor Lic #2705188660, 100% Fully Licensed & Insured) is pleased to present this proposal for marine construction and installation services.\n\n`
                 ) +
-                sections.map((s, i) => `${isContr ? `SECTION ${i + 1}` : `${i + 1}`} - ${s.type.toUpperCase()}:\n- Quantity / Dimensions: ${s.dimensions} ${s.type.toLowerCase().includes('dock') ? 'SQF' : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap')) ? 'Linear Feet' : 'Units'}\n- Description / Materials: ${s.description || 'Standard installation'}\n- Fasteners & Hardware: Marine-grade corrosion-resistant hardware\n`).join('\n') +
-                `\nSTANDARD EXCLUSIONS:\n- Permits, regulatory filings, and engineering drawings (unless specifically noted)\n- Geotechnical soil testing or environmental surveys\n- Hidden subsurface or underwater obstructions\n- Electrical service connection / high-voltage utility tie-ins beyond rough-in`
+                sections.map((s, i) => `${isContr ? `SECTION ${i + 1}` : `${i + 1}`} - ${s.type.toUpperCase()}:\n- Quantity / Dimensions: ${s.dimensions} ${s.type.toLowerCase().includes('dock') ? 'SQF' : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('fence')) ? 'Linear Feet' : 'Units'}\n- Description / Materials: ${s.description || 'Standard installation'}\n- Fasteners & Hardware: Heavy-duty exterior corrosion-resistant hardware\n`).join('\n') +
+                (isFencingDoc
+                    ? `\nSTANDARD EXCLUSIONS:\n- Permits, Property Surveys, and HOA Approvals\n- Underground Utilities and Obstructions\n- Site Preparation and Landscaping\n- Existing Fence Removal and Disposal\n- Unforeseen Site Conditions and Additional Work`
+                    : `\nSTANDARD EXCLUSIONS:\n- Permits, regulatory filings, and engineering drawings (unless specifically noted)\n- Geotechnical soil testing or environmental surveys\n- Hidden subsurface or underwater obstructions\n- Electrical service connection / high-voltage utility tie-ins beyond rough-in`
+                )
             );
         }
     };
@@ -494,13 +503,13 @@ const QuoteGenerator: React.FC = () => {
     const buildFallbackSection = (s: QuoteSection, idx: number, isContractMode?: boolean): string => {
         const isContr = isContractMode ?? (docType === 'contract');
         const items = getItemsForType(s.type).filter(i => s.selectedItems.includes(i.id)).map(i => i.label);
-        const unitLabel = s.type.toLowerCase().includes('dock') ? 'SQF' : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('handrail')) ? 'Linear Feet' : 'Units';
+        const unitLabel = s.type.toLowerCase().includes('dock') ? 'SQF' : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('handrail') || s.type.toLowerCase().includes('fence')) ? 'Linear Feet' : 'Units';
         const bullets: string[] = [];
 
         if (s.description && s.description.trim()) {
             bullets.push(`Furnish and install according to custom specifications: ${s.description.trim()}.`);
         } else if (items.length > 0) {
-            bullets.push(`Supply and complete installation of specified marine components: ${items.join(', ')}.`);
+            bullets.push(`Supply and complete installation of specified components: ${items.join(', ')}.`);
         } else {
             bullets.push(`Complete installation and craftsmanship of ${s.type} covering approximately ${s.dimensions} ${unitLabel}.`);
         }
@@ -510,7 +519,12 @@ const QuoteGenerator: React.FC = () => {
         }
 
         const lower = s.type.toLowerCase();
-        if (lower.includes('pwc') || lower.includes('floating')) {
+        if (lower.includes('fence')) {
+            bullets.push(`Post holes augered and excavated to specified depth, with all support posts plumbed and securely set in concrete footings.`);
+            bullets.push(`Framework, rails, and fencing components installed with uniform alignment, level grade transition, and exterior corrosion-resistant hardware.`);
+            bullets.push(`Gates and access hardware adjusted for smooth operation with heavy-duty hinges and secure latch mechanisms.`);
+            bullets.push(`Precision alignment, clean finished sightlines, and complete site cleanup upon completion.`);
+        } else if (lower.includes('pwc') || lower.includes('floating')) {
             bullets.push(`Anchor securely utilizing heavy-duty marine-grade pile mounting brackets, guide piles or stiff arms, and corrosion-resistant fasteners.`);
             bullets.push(`Calibrate flotation, roller alignment, and ensure smooth vessel drive-on/launch docking functionality.`);
         } else if (lower.includes('aluminum') || lower.includes('walk') || lower.includes('gangway')) {
@@ -585,7 +599,72 @@ const QuoteGenerator: React.FC = () => {
             }
 
             const isContractDoc = docType === 'contract';
-            const prompt = `You are a licensed master marine construction estimator and contract administrator preparing a comprehensive, highly professional ${isContractDoc ? 'CONSTRUCTION CONTRACT & AGREEMENT' : 'CONSTRUCTION PROPOSAL'} for "Coastal VA Marine Construction", a Commonwealth of Virginia DPOR Class A Contractor (Lic #2705188660, Classifications: DRY, MCC) and 100% Fully Licensed & Insured marine contracting firm.
+            const isFencingDoc = docType === 'fencing';
+            const prompt = isFencingDoc
+                ? `You are a professional residential and commercial fencing estimator and project manager preparing a comprehensive, highly formal FENCING PROPOSAL for "Coastal VA Fencing", a premier 100% Fully Insured fencing installation contractor.
+
+Document Type: Formal Fencing Proposal
+Company Name: Coastal VA Fencing (100% Fully Insured — DO NOT mention any Class A license or license numbers)
+Project Title: ${projectTitle.trim() ? projectTitle.trim() : 'Fencing Installation Proposal'}
+Client Name: ${clientName || 'Valued Client'}
+Project Address: ${clientAddress || 'Client Site Location'}
+
+PROJECT OPTIONS & SPECIFICATIONS:
+${projectDesc}
+
+CRITICAL INSTRUCTIONS (MUST BE 100% IN ENGLISH):
+1. TITLE:
+   - If user specified a Title ("${projectTitle.trim()}"), use it.
+   - Otherwise generate an accurate, formal, descriptive title in English (e.g. "Residential Privacy & Security Fencing Installation").
+
+2. MANDATORY ITEMIZED SPECIFICATIONS BREAKDOWN:
+   - Generate an item in the "sections" array for EVERY SINGLE section/option listed above (${activeSections.length} total).
+   - For EACH item, provide at least 3 to 4 comprehensive, technical bullet points in English detailing:
+     * Post hole excavation, augering to specified depth below frost line, plumb post alignment, and setting securely in high-strength concrete footings.
+     * Material specifications (e.g. Wood, Vinyl, Chain Link, Aluminum), heights (e.g. 4ft, 6ft), rails, pickets, framework, and exterior-grade corrosion-resistant fasteners.
+     * Gate construction, heavy-duty self-closing hinges, padlockable latches, drop rods, and sag-prevention truss kits (if gates are included).
+     * Level line adjustments, property contour following, and meticulous post-installation cleanup.
+
+3. SCOPE OF WORK INTRODUCTION:
+   - Provide a 2 to 3 sentence formal introductory statement in English from "Coastal VA Fencing" (100% Fully Insured) summarizing the project scope, quality workmanship, and dedicated customer satisfaction.
+   - DO NOT mention any Class A license or license numbers.
+
+4. MANDATORY STANDARD EXCLUSIONS (EXACT 5 ITEMS):
+   - You MUST include these EXACT 5 standard fencing exclusions in English:
+     1. Permits, Property Surveys, and HOA Approvals
+     2. Underground Utilities and Obstructions
+     3. Site Preparation and Landscaping
+     4. Existing Fence Removal and Disposal
+     5. Unforeseen Site Conditions and Additional Work
+
+5. FORMATTING RULES (STRICT):
+   - ALL OUTPUT MUST BE 100% IN ENGLISH.
+   - Output PLAIN TEXT ONLY within the JSON fields. NO markdown bolding (**), NO asterisks (*), NO markdown hashes (#).
+   - DO NOT mention dollar amounts or prices in the scope bullet text.
+
+Return ONLY a valid JSON object matching this schema:
+{
+  "title": "Descriptive Project Title in English",
+  "introduction": "Professional 2-3 sentence introductory overview from Coastal VA Fencing in English.",
+  "sections": [
+    {
+      "name": "OPTION TITLE (e.g. WOOD FENCE 6FT)",
+      "bullets": [
+        "Comprehensive bullet detailing post holes, concrete footings, and structural posts in English...",
+        "Comprehensive bullet detailing rails, pickets, fasteners, and materials in English...",
+        "Comprehensive bullet detailing gates, hardware, alignment, and site cleanup in English..."
+      ]
+    }
+  ],
+  "exclusions": [
+    "Permits, Property Surveys, and HOA Approvals",
+    "Underground Utilities and Obstructions",
+    "Site Preparation and Landscaping",
+    "Existing Fence Removal and Disposal",
+    "Unforeseen Site Conditions and Additional Work"
+  ]
+}`
+                : `You are a licensed master marine construction estimator and contract administrator preparing a comprehensive, highly professional ${isContractDoc ? 'CONSTRUCTION CONTRACT & AGREEMENT' : 'CONSTRUCTION PROPOSAL'} for "Coastal VA Marine Construction", a Commonwealth of Virginia DPOR Class A Contractor (Lic #2705188660, Classifications: DRY, MCC) and 100% Fully Licensed & Insured marine contracting firm.
 
 Document Type: ${isContractDoc ? 'Legally Binding Construction Contract & Agreement' : 'Formal Construction Proposal'}
 Project Title: ${projectTitle.trim() ? projectTitle.trim() : (isContractDoc ? 'Marine Construction Contract & Agreement' : 'Marine Construction Proposal')}
@@ -686,6 +765,8 @@ Return ONLY a valid JSON object matching this schema:
             const intro = (parsed.introduction || parsed.intro || (typeof parsed.scopeOfWork === 'string' && !parsed.scopeOfWork.toUpperCase().includes('OPTION') && !parsed.scopeOfWork.toUpperCase().includes('SECTION') && !parsed.scopeOfWork.match(/\b\d+\s*-\s*[A-Z]/) ? parsed.scopeOfWork : '') || '').trim();
             if (isContractDoc) {
                 fullScope += `CONTRACT AGREEMENT & SCOPE OF WORK:\n${intro || 'This Construction Agreement and Contract is entered into between Coastal VA Marine Construction LLC (Commonwealth of Virginia DPOR Class A Contractor Lic #2705188660, 100% Fully Licensed & Insured) and the Client. All marine construction, materials, and installations described herein shall be performed in a professional manner according to standard marine practices and engineering specifications.'}\n\n`;
+            } else if (isFencingDoc) {
+                fullScope += `SCOPE OF WORK:\n${intro || 'Coastal VA Fencing (100% Fully Insured) is pleased to present this comprehensive proposal for professional fencing installation services. All work will be executed with premium-grade fencing materials, proven craftsmanship, and dedicated property care.'}\n\n`;
             } else {
                 fullScope += `SCOPE OF WORK:\n${intro || 'Coastal VA Marine Construction (Commonwealth of Virginia DPOR Class A Contractor Lic #2705188660, 100% Fully Licensed & Insured) is pleased to present this comprehensive proposal. All work will be executed with premium marine-grade materials, proven craftsmanship, and strict adherence to coastal building standards.'}\n\n`;
             }
@@ -748,29 +829,47 @@ Return ONLY a valid JSON object matching this schema:
             // Standard Exclusions
             if (!fullScope.includes("STANDARD EXCLUSIONS:")) {
                 fullScope += `STANDARD EXCLUSIONS:\n`;
-                if (Array.isArray(parsed.exclusions) && parsed.exclusions.length > 0) {
-                    parsed.exclusions.forEach((e: string) => {
-                        const clean = e.replace(/^[-*•\d\.)\s]+/, '').trim();
-                        if (clean) fullScope += `- ${clean}\n`;
-                    });
-                } else if (typeof parsed.exclusions === 'string' && parsed.exclusions.trim()) {
-                    const exclLines = parsed.exclusions
-                        .split('\n')
-                        .map((l: string) => l.replace(/^[-*•\d\.)\s]+/, '').trim())
-                        .filter((l: string) => l.length > 0);
-                    if (exclLines.length > 0) {
-                        exclLines.forEach((l: string) => { fullScope += `- ${l}\n`; });
+                if (isFencingDoc) {
+                    const fencingExclusionsList = [
+                        "Permits, Property Surveys, and HOA Approvals",
+                        "Underground Utilities and Obstructions",
+                        "Site Preparation and Landscaping",
+                        "Existing Fence Removal and Disposal",
+                        "Unforeseen Site Conditions and Additional Work"
+                    ];
+                    if (Array.isArray(parsed.exclusions) && parsed.exclusions.length > 0) {
+                        parsed.exclusions.forEach((e: string) => {
+                            const clean = e.replace(/^[-*•\d\.)\s]+/, '').trim();
+                            if (clean) fullScope += `- ${clean}\n`;
+                        });
+                    } else {
+                        fencingExclusionsList.forEach(e => { fullScope += `- ${e}\n`; });
+                    }
+                } else {
+                    if (Array.isArray(parsed.exclusions) && parsed.exclusions.length > 0) {
+                        parsed.exclusions.forEach((e: string) => {
+                            const clean = e.replace(/^[-*•\d\.)\s]+/, '').trim();
+                            if (clean) fullScope += `- ${clean}\n`;
+                        });
+                    } else if (typeof parsed.exclusions === 'string' && parsed.exclusions.trim()) {
+                        const exclLines = parsed.exclusions
+                            .split('\n')
+                            .map((l: string) => l.replace(/^[-*•\d\.)\s]+/, '').trim())
+                            .filter((l: string) => l.length > 0);
+                        if (exclLines.length > 0) {
+                            exclLines.forEach((l: string) => { fullScope += `- ${l}\n`; });
+                        } else {
+                            fullScope += `- Permits, regulatory filings, and engineering drawings (unless specifically noted)\n`;
+                            fullScope += `- Geotechnical soil testing or environmental surveys\n`;
+                            fullScope += `- Hidden subsurface or underwater obstructions\n`;
+                            fullScope += `- Electrical service connection / high-voltage utility tie-ins beyond rough-in\n`;
+                        }
                     } else {
                         fullScope += `- Permits, regulatory filings, and engineering drawings (unless specifically noted)\n`;
                         fullScope += `- Geotechnical soil testing or environmental surveys\n`;
                         fullScope += `- Hidden subsurface or underwater obstructions\n`;
                         fullScope += `- Electrical service connection / high-voltage utility tie-ins beyond rough-in\n`;
                     }
-                } else {
-                    fullScope += `- Permits, regulatory filings, and engineering drawings (unless specifically noted)\n`;
-                    fullScope += `- Geotechnical soil testing or environmental surveys\n`;
-                    fullScope += `- Hidden subsurface or underwater obstructions\n`;
-                    fullScope += `- Electrical service connection / high-voltage utility tie-ins beyond rough-in\n`;
                 }
             }
 
@@ -788,10 +887,11 @@ Return ONLY a valid JSON object matching this schema:
         }
     };
 
-    // PDF Generation - Premium Modern Formal Design (Supports Proposal & Contract)
-    const generatePDF = (overrideDocType?: 'proposal' | 'contract') => {
+    // PDF Generation - Premium Modern Formal Design (Supports Proposal, Contract & Fencing)
+    const generatePDF = (overrideDocType?: 'proposal' | 'contract' | 'fencing') => {
         const activeDocType = overrideDocType || docType;
         const isContract = activeDocType === 'contract';
+        const isFencing = activeDocType === 'fencing';
 
         const doc = new jsPDF({ format: 'letter', unit: 'mm' });
         const width = doc.internal.pageSize.getWidth();
@@ -819,11 +919,11 @@ Return ONLY a valid JSON object matching this schema:
             doc.setFont("helvetica", "bold");
             doc.setFontSize(16);
             doc.setTextColor(255, 255, 255);
-            doc.text("COASTAL VA MARINE CONSTRUCTION", margin, 15);
+            doc.text(isFencing ? "COASTAL VA FENCING" : "COASTAL VA MARINE CONSTRUCTION", margin, 15);
 
-            // Subtitle on left & License on right (with safe margin to prevent collision)
+            // Subtitle on left & License/Insurance on right (with safe margin to prevent collision)
             const rightEdge = width - margin;
-            const licenseText = "VA CLASS A LIC #2705188660 • 100% FULLY INSURED";
+            const licenseText = isFencing ? "100% FULLY INSURED" : "VA CLASS A LIC #2705188660 • 100% FULLY INSURED";
             doc.setFont("helvetica", "bold");
             doc.setFontSize(7.5);
             const licenseWidth = doc.getTextWidth(licenseText);
@@ -848,10 +948,10 @@ Return ONLY a valid JSON object matching this schema:
 
             // Ensure at least 10mm clear margin between left subtitle and right license tag
             const maxSubWidth = Math.max(30, licenseStartX - margin - 10);
-            const prefix = isContract ? "CONTRACT" : "PROPOSAL";
+            const prefix = isContract ? "CONTRACT" : (isFencing ? "FENCING PROPOSAL" : "PROPOSAL");
             const fullSub = projectTitle.trim()
                 ? `${prefix} • ${projectTitle.trim().toUpperCase()}`
-                : (isContract ? "CONSTRUCTION CONTRACT & AGREEMENT" : "CONSTRUCTION PROPOSAL");
+                : (isContract ? "CONSTRUCTION CONTRACT & AGREEMENT" : (isFencing ? "FENCING INSTALLATION PROPOSAL" : "CONSTRUCTION PROPOSAL"));
 
             let subText = fullSub;
             if (doc.getTextWidth(subText) > maxSubWidth) {
@@ -874,9 +974,11 @@ Return ONLY a valid JSON object matching this schema:
             doc.setFont("helvetica", "normal");
             doc.setFontSize(7);
             doc.setTextColor(LABEL[0], LABEL[1], LABEL[2]);
-            const footerText = isContract
-                ? "Coastal VA Marine Construction LLC  •  Construction Contract  •  VA Class A Lic #2705188660  •  100% Fully Licensed & Insured"
-                : "Coastal VA Marine Construction  •  VA Class A Lic #2705188660  •  100% Fully Licensed & Insured  •  Chesapeake, VA";
+            const footerText = isFencing
+                ? "Coastal VA Fencing  •  100% Fully Insured  •  Chesapeake, VA"
+                : (isContract
+                    ? "Coastal VA Marine Construction LLC  •  Construction Contract  •  VA Class A Lic #2705188660  •  100% Fully Licensed & Insured"
+                    : "Coastal VA Marine Construction  •  VA Class A Lic #2705188660  •  100% Fully Licensed & Insured  •  Chesapeake, VA");
             doc.text(footerText, width / 2, height - 8, { align: 'center' });
         };
 
@@ -937,30 +1039,57 @@ Return ONLY a valid JSON object matching this schema:
         doc.setFillColor(CYAN[0], CYAN[1], CYAN[2]);
         doc.roundedRect(cardX, cardY, cardW, 1.2, 1, 1, 'F');
 
-        // Header inside card
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(7);
-        doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
-        doc.text("LICENSED & 100% FULLY INSURED", cardX + 4, cardY + 5.5);
+        if (isFencing) {
+            // Header inside card
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(7.5);
+            doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
+            doc.text("100% FULLY INSURED", cardX + 4, cardY + 5.5);
 
-        // Commonwealth line
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(7.5);
-        doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
-        doc.text("Commonwealth of Virginia — DPOR", cardX + 4, cardY + 10.5);
+            // Company line
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(7.5);
+            doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
+            doc.text("Coastal VA Fencing", cardX + 4, cardY + 10.5);
 
-        // License & Classifications
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(7);
-        doc.setTextColor(BODY[0], BODY[1], BODY[2]);
-        doc.text("Class A Contractor Lic #2705188660", cardX + 4, cardY + 15);
-        doc.text("Classifications: DRY, MCC (Marine)", cardX + 4, cardY + 19);
+            // Services & Quality
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(7);
+            doc.setTextColor(BODY[0], BODY[1], BODY[2]);
+            doc.text("Residential & Commercial Fencing", cardX + 4, cardY + 15);
+            doc.text("Quality Materials & Professional Installation", cardX + 4, cardY + 19);
 
-        // Insurance status
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(6.8);
-        doc.setTextColor(ACCENT_GREEN[0], ACCENT_GREEN[1], ACCENT_GREEN[2]);
-        doc.text("100% General Liability & Workers' Comp", cardX + 4, cardY + 23);
+            // Insurance status
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(6.8);
+            doc.setTextColor(ACCENT_GREEN[0], ACCENT_GREEN[1], ACCENT_GREEN[2]);
+            doc.text("100% General Liability & Workers' Comp", cardX + 4, cardY + 23);
+        } else {
+            // Header inside card
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(7);
+            doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
+            doc.text("LICENSED & 100% FULLY INSURED", cardX + 4, cardY + 5.5);
+
+            // Commonwealth line
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(7.5);
+            doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
+            doc.text("Commonwealth of Virginia — DPOR", cardX + 4, cardY + 10.5);
+
+            // License & Classifications
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(7);
+            doc.setTextColor(BODY[0], BODY[1], BODY[2]);
+            doc.text("Class A Contractor Lic #2705188660", cardX + 4, cardY + 15);
+            doc.text("Classifications: DRY, MCC (Marine)", cardX + 4, cardY + 19);
+
+            // Insurance status
+            doc.setFont("helvetica", "bold");
+            doc.setFontSize(6.8);
+            doc.setTextColor(ACCENT_GREEN[0], ACCENT_GREEN[1], ACCENT_GREEN[2]);
+            doc.text("100% General Liability & Workers' Comp", cardX + 4, cardY + 23);
+        }
 
         // Ensure y is below both the client info and the credential card
         y = Math.max(y, cardY + cardH + 4);
@@ -975,12 +1104,15 @@ Return ONLY a valid JSON object matching this schema:
         doc.setFont("helvetica", "bold");
         doc.setFontSize(10);
         doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
-        doc.text(isContract ? "CONTRACT SCOPE OF WORK & SPECIFICATIONS" : "SCOPE OF WORK & SPECIFICATIONS", margin, y);
+        const scopeHeading = isContract 
+            ? "CONTRACT SCOPE OF WORK & SPECIFICATIONS" 
+            : (isFencing ? "FENCING SCOPE OF WORK & SPECIFICATIONS" : "SCOPE OF WORK & SPECIFICATIONS");
+        doc.text(scopeHeading, margin, y);
         y += 3;
         // Cyan underline for section heading
         doc.setDrawColor(CYAN[0], CYAN[1], CYAN[2]);
         doc.setLineWidth(0.6);
-        doc.line(margin, y, margin + (isContract ? 78 : 60), y);
+        doc.line(margin, y, margin + (isContract ? 78 : (isFencing ? 74 : 60)), y);
         doc.setLineWidth(0.2);
         y += 7;
 
@@ -988,13 +1120,34 @@ Return ONLY a valid JSON object matching this schema:
         doc.setFontSize(9);
         doc.setTextColor(BODY[0], BODY[1], BODY[2]);
 
-        const displayScope = isContract
+        let displayScope = isContract
             ? (scopeOfWork || '')
                 .replace(/\bOPTION\s+(\d+)\s*[-:]*\s*/gi, 'SECTION $1 - ')
                 .replace(/^SCOPE OF WORK:/im, 'CONTRACT AGREEMENT & SCOPE OF WORK:')
             : (scopeOfWork || '')
                 .replace(/\b(?:OPTION|SECTION)\s+(\d+)\s*[-:]*\s*/gi, '$1 - ')
                 .replace(/^CONTRACT AGREEMENT & SCOPE OF WORK:/im, 'SCOPE OF WORK:');
+
+        if (isFencing) {
+            // Clean out any accidental marine company names or licenses if present in scopeOfWork
+            displayScope = displayScope
+                .replace(/Coastal VA Marine Construction LLC/gi, 'Coastal VA Fencing')
+                .replace(/Coastal VA Marine Construction/gi, 'Coastal VA Fencing')
+                .replace(/\(?Commonwealth of Virginia (?:DPOR )?Class A Contractor Lic #2705188660,?\s*100% Fully Licensed & Insured\)?/gi, '(100% Fully Insured)')
+                .replace(/\(?VA Class A Lic #2705188660 • 100% Fully Insured\)?/gi, '(100% Fully Insured)')
+                .replace(/Class A Lic #2705188660/gi, '100% Fully Insured')
+                .replace(/Lic #2705188660/gi, '');
+
+            const fencingExclusions = "STANDARD EXCLUSIONS:\n- Permits, Property Surveys, and HOA Approvals\n- Underground Utilities and Obstructions\n- Site Preparation and Landscaping\n- Existing Fence Removal and Disposal\n- Unforeseen Site Conditions and Additional Work";
+            if (displayScope.includes("STANDARD EXCLUSIONS:")) {
+                const parts = displayScope.split(/STANDARD EXCLUSIONS:/i);
+                if (!parts[1].includes("Permits, Property Surveys, and HOA Approvals")) {
+                    displayScope = parts[0].trimEnd() + "\n\n" + fencingExclusions;
+                }
+            } else {
+                displayScope = displayScope.trimEnd() + "\n\n" + fencingExclusions;
+            }
+        }
         const lines = doc.splitTextToSize(displayScope, width - margin * 2);
         for (let i = 0; i < lines.length; i++) {
             if (y > height - 25) {
@@ -1065,7 +1218,7 @@ Return ONLY a valid JSON object matching this schema:
 
                     const unitLabel = s.type.toLowerCase().includes('dock') 
                         ? 'SQF' 
-                        : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('handrail')) 
+                        : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('handrail') || s.type.toLowerCase().includes('fence')) 
                             ? 'LF' 
                             : 'Units';
                     const rawDims = (s.dimensions || '').trim();
@@ -1292,7 +1445,7 @@ Return ONLY a valid JSON object matching this schema:
 
                     const unitLabel = s.type.toLowerCase().includes('dock') 
                         ? 'SQF' 
-                        : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('handrail')) 
+                        : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('handrail') || s.type.toLowerCase().includes('fence')) 
                             ? 'LF' 
                             : 'Units';
                     const rawDims = (s.dimensions || '').trim();
@@ -1449,13 +1602,16 @@ Return ONLY a valid JSON object matching this schema:
             doc.setFontSize(7);
             doc.setTextColor(LABEL[0], LABEL[1], LABEL[2]);
             doc.text("CLIENT SIGNATURE & DATE", sigLeftX, y);
-            doc.text("COASTAL VA REPRESENTATIVE & DATE", sigRightX, y);
+            doc.text(isFencing ? "COASTAL VA FENCING & DATE" : "COASTAL VA REPRESENTATIVE & DATE", sigRightX, y);
 
             y += 8;
             doc.setFont("helvetica", "normal");
             doc.setFontSize(6.8);
             doc.setTextColor(LABEL[0], LABEL[1], LABEL[2]);
-            doc.text("Coastal VA Marine Construction LLC is a licensed Class A Contractor in Virginia (DPOR Lic #2705188660) and maintains 100% Comprehensive General Liability and Workers' Compensation coverage on all projects.", width / 2, y, { align: 'center', maxWidth: width - margin * 2 });
+            const disclaimerText = isFencing
+                ? "Coastal VA Fencing maintains 100% Comprehensive General Liability and Workers' Compensation coverage on all fencing projects."
+                : "Coastal VA Marine Construction LLC is a licensed Class A Contractor in Virginia (DPOR Lic #2705188660) and maintains 100% Comprehensive General Liability and Workers' Compensation coverage on all projects.";
+            doc.text(disclaimerText, width / 2, y, { align: 'center', maxWidth: width - margin * 2 });
 
             drawFooter();
         }
@@ -1632,10 +1788,14 @@ Return ONLY a valid JSON object matching this schema:
 
         // When exporting proposals -> name with Project Address (e.g. 123 Ocean Dr.pdf)
         // When exporting contracts -> name with Contract and Project Address (e.g. Contract - 123 Ocean Dr.pdf)
+        // When exporting fencing -> name with Fencing and Project Address (e.g. Fencing - 123 Ocean Dr.pdf)
         let baseName = '';
         if (isContract) {
             const addr = cleanFileName(clientAddress) || cleanFileName(projectTitle) || cleanFileName(clientName);
             baseName = addr ? `Contract - ${addr}` : 'Contract';
+        } else if (isFencing) {
+            const addr = cleanFileName(clientAddress) || cleanFileName(projectTitle) || cleanFileName(clientName);
+            baseName = addr ? `Fencing - ${addr}` : 'Fencing Proposal';
         } else {
             baseName = cleanFileName(clientAddress) || cleanFileName(projectTitle) || cleanFileName(clientName) || 'Proposal';
         }
@@ -1752,7 +1912,7 @@ Return ONLY a valid JSON object matching this schema:
                 <div className="flex items-center gap-3">
                     <div className="hidden md:flex items-center gap-2 bg-emerald-50 text-emerald-800 border border-emerald-200/60 px-3.5 py-1.5 rounded-xl text-xs font-bold shadow-sm">
                         <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                        <span>VA Class A Lic #2705188660 • 100% Fully Insured</span>
+                        <span>{docType === 'fencing' ? 'Coastal VA Fencing • 100% Fully Insured' : 'VA Class A Lic #2705188660 • 100% Fully Insured'}</span>
                     </div>
                     <button onClick={() => setShowSettings(!showSettings)} className="p-2 hover:bg-slate-100 rounded-lg transition-colors">
                         <Settings className="w-5 h-5 text-slate-400" />
@@ -1880,7 +2040,17 @@ Return ONLY a valid JSON object matching this schema:
                                         <Plus className="w-3 h-3" /> + Nuevo Tipo
                                     </button>
                                 </div>
-                                <select value={currentType} onChange={e => setCurrentType(e.target.value)} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold text-slate-700 outline-none focus:border-cyan-400">
+                                <select 
+                                    value={currentType} 
+                                    onChange={e => {
+                                        const val = e.target.value;
+                                        setCurrentType(val);
+                                        if (val.toLowerCase().includes('fence') && docType === 'proposal') {
+                                            setDocType('fencing');
+                                        }
+                                    }} 
+                                    className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold text-slate-700 outline-none focus:border-cyan-400"
+                                >
                                     {(Array.isArray(projectTypes) ? projectTypes : DEFAULT_PROJECT_TYPES).map(t => <option key={t} value={t}>{t}</option>)}
                                 </select>
                             </div>
@@ -1982,37 +2152,52 @@ Return ONLY a valid JSON object matching this schema:
                     <div className="bg-white p-8 rounded-[2rem] shadow-sm border border-slate-100 flex flex-col relative">
                         <div className="absolute -top-3 left-6 bg-cyan-100 text-cyan-800 px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest">Step 2: Scope & Export</div>
 
-                        {/* Document Type Selector (Proposal vs Contract) */}
+                        {/* Document Type Selector (Proposal vs Contract vs Fencing) */}
                         <div className="mb-4 mt-2">
                             <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1.5">
                                 Document Type (Tipo de Documento)
                             </label>
-                            <div className="grid grid-cols-2 gap-2 bg-slate-100 p-1.5 rounded-2xl border border-slate-200">
+                            <div className="grid grid-cols-3 gap-2 bg-slate-100 p-1.5 rounded-2xl border border-slate-200">
                                 <button
                                     type="button"
                                     onClick={() => setDocType('proposal')}
-                                    className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
+                                    className={`py-2.5 px-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
                                         docType === 'proposal'
                                             ? 'bg-white text-slate-800 shadow-md border border-slate-200/80 scale-[1.01]'
                                             : 'text-slate-500 hover:text-slate-700 hover:bg-slate-200/50'
                                     }`}
                                 >
-                                    <FileText className={`w-4 h-4 ${docType === 'proposal' ? 'text-cyan-600' : 'text-slate-400'}`} />
+                                    <FileText className={`w-3.5 h-3.5 ${docType === 'proposal' ? 'text-cyan-600' : 'text-slate-400'}`} />
                                     <span>Proposal</span>
                                 </button>
                                 <button
                                     type="button"
                                     onClick={() => setDocType('contract')}
-                                    className={`py-2.5 px-3 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
+                                    className={`py-2.5 px-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
                                         docType === 'contract'
                                             ? 'bg-[#0a192f] text-cyan-400 shadow-md border border-slate-800 scale-[1.01]'
                                             : 'text-slate-500 hover:text-slate-700 hover:bg-slate-200/50'
                                     }`}
                                 >
-                                    <FileCheck className={`w-4 h-4 ${docType === 'contract' ? 'text-cyan-400' : 'text-slate-400'}`} />
+                                    <FileCheck className={`w-3.5 h-3.5 ${docType === 'contract' ? 'text-cyan-400' : 'text-slate-400'}`} />
                                     <span>Contract</span>
                                     <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-full ${docType === 'contract' ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-400/30' : 'bg-slate-200 text-slate-500'}`}>
                                         10% Ret.
+                                    </span>
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setDocType('fencing')}
+                                    className={`py-2.5 px-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                                        docType === 'fencing'
+                                            ? 'bg-gradient-to-r from-emerald-600 to-teal-700 text-white shadow-md scale-[1.01]'
+                                            : 'text-slate-500 hover:text-slate-700 hover:bg-slate-200/50'
+                                    }`}
+                                >
+                                    <ShieldCheck className={`w-3.5 h-3.5 ${docType === 'fencing' ? 'text-emerald-200' : 'text-slate-400'}`} />
+                                    <span>Fencing</span>
+                                    <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-full ${docType === 'fencing' ? 'bg-white/20 text-white' : 'bg-slate-200 text-slate-500'}`}>
+                                        Insured
                                     </span>
                                 </button>
                             </div>
@@ -2038,12 +2223,37 @@ Return ONLY a valid JSON object matching this schema:
                             </div>
                         )}
 
+                        {/* Fencing Notice Banner */}
+                        {docType === 'fencing' && (
+                            <div className="bg-teal-50/90 border border-teal-200 rounded-2xl p-3.5 mb-4 text-xs text-teal-950 flex items-start gap-2.5 shadow-sm">
+                                <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
+                                <div className="space-y-0.5">
+                                    <div className="flex items-center gap-2">
+                                        <span className="font-extrabold text-[11px] text-teal-900 uppercase tracking-wide">
+                                            Coastal VA Fencing Active
+                                        </span>
+                                        <span className="bg-teal-600 text-white text-[9px] font-black px-1.5 py-0.2 rounded uppercase">
+                                            100% Fully Insured
+                                        </span>
+                                    </div>
+                                    <p className="text-[11px] text-teal-800 leading-snug">
+                                        Generates branded proposal under <strong>COASTAL VA FENCING</strong> (no license number) with custom standard exclusions: Permits/HOA, Utilities, Landscaping, Old Fence Removal, and Unforeseen Conditions.
+                                    </p>
+                                </div>
+                            </div>
+                        )}
+
                         <div className="flex justify-between items-center mb-4">
                             <h3 className="font-black text-slate-700 uppercase tracking-widest text-sm flex items-center gap-2">
                                 {docType === 'contract' ? (
                                     <>
                                         <FileCheck className="w-4 h-4 text-cyan-600" />
                                         <span>Contract Scope & Terms</span>
+                                    </>
+                                ) : docType === 'fencing' ? (
+                                    <>
+                                        <ShieldCheck className="w-4 h-4 text-teal-600" />
+                                        <span>Fencing Proposal Scope</span>
                                     </>
                                 ) : (
                                     <>
@@ -2058,7 +2268,7 @@ Return ONLY a valid JSON object matching this schema:
                                     className="bg-red-500 hover:bg-red-600 active:scale-95 text-white px-3.5 py-1.5 rounded-lg font-bold text-xs uppercase flex items-center gap-1.5 shadow-lg shadow-red-500/20 transition-all"
                                 >
                                     <FileText className="w-3.5 h-3.5" />
-                                    <span>{docType === 'contract' ? 'Export Contract' : 'Export Proposal'}</span>
+                                    <span>{docType === 'contract' ? 'Export Contract' : docType === 'fencing' ? 'Export Fencing' : 'Export Proposal'}</span>
                                 </button>
                             )}
                         </div>
@@ -2109,17 +2319,39 @@ Return ONLY a valid JSON object matching this schema:
                                         className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 active:scale-[0.99] text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg shadow-red-500/25 transition-all"
                                     >
                                         <FileText className="w-4 h-4" /> 
-                                        <span>{docType === 'contract' ? 'Export Contract PDF (with 10% Retainage)' : 'Export Proposal PDF'}</span>
+                                        <span>{docType === 'contract' ? 'Export Contract PDF (with 10% Retainage)' : docType === 'fencing' ? 'Export Fencing Proposal PDF' : 'Export Proposal PDF'}</span>
                                     </button>
                                     <div className="flex justify-between items-center px-1 text-[11px]">
-                                        <span className="text-slate-400 font-medium">Also available:</span>
-                                        <button
-                                            type="button"
-                                            onClick={() => generatePDF(docType === 'contract' ? 'proposal' : 'contract')}
-                                            className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer flex items-center gap-1"
-                                        >
-                                            {docType === 'contract' ? 'Export as Proposal PDF instead' : 'Export as Contract PDF instead'} →
-                                        </button>
+                                        <span className="text-slate-400 font-medium">Switch view:</span>
+                                        <div className="flex gap-2">
+                                            {docType !== 'fencing' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDocType('fencing')}
+                                                    className="text-teal-600 hover:text-teal-700 font-bold hover:underline cursor-pointer"
+                                                >
+                                                    Fencing Mode
+                                                </button>
+                                            )}
+                                            {docType !== 'proposal' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDocType('proposal')}
+                                                    className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
+                                                >
+                                                    Proposal Mode
+                                                </button>
+                                            )}
+                                            {docType !== 'contract' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDocType('contract')}
+                                                    className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
+                                                >
+                                                    Contract Mode
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
                                 </div>
                             </div>
@@ -2132,7 +2364,9 @@ Return ONLY a valid JSON object matching this schema:
                                     rows={16}
                                     placeholder={docType === 'contract'
                                         ? "CONTRACT AGREEMENT & SCOPE OF WORK:\n\nSECTION 1 - PIER CONSTRUCTION:\n- Install treated wood piling, 12\" diameter\n- Frame with 2x10 stringers\n...\n\nSTANDARD EXCLUSIONS:\nPermits, Engineering..."
-                                        : "SCOPE OF WORK:\n\n1 - Pier Construction:\n- Install treated wood piling, 12\" diameter\n- Frame with 2x10 stringers\n...\n\nSTANDARD EXCLUSIONS:\nPermits, Engineering..."
+                                        : docType === 'fencing'
+                                            ? "SCOPE OF WORK:\nCoastal VA Fencing (100% Fully Insured) is pleased to present this proposal for professional fencing installation services.\n\n1 - FENCE INSTALLATION:\n- Quantity / Dimensions: 150 Linear Feet\n- Description / Materials: Wood Fence 6ft\n- Fasteners & Hardware: Heavy-duty exterior corrosion-resistant hardware\n\nSTANDARD EXCLUSIONS:\n- Permits, Property Surveys, and HOA Approvals\n- Underground Utilities and Obstructions\n- Site Preparation and Landscaping\n- Existing Fence Removal and Disposal\n- Unforeseen Site Conditions and Additional Work"
+                                            : "SCOPE OF WORK:\n\n1 - Pier Construction:\n- Install treated wood piling, 12\" diameter\n- Frame with 2x10 stringers\n...\n\nSTANDARD EXCLUSIONS:\nPermits, Engineering..."
                                     }
                                     className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm text-slate-600 outline-none focus:border-cyan-400 resize-none leading-relaxed font-mono shadow-inner"
                                 />
@@ -2159,18 +2393,42 @@ Return ONLY a valid JSON object matching this schema:
                                         className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg transition-all"
                                     >
                                         <FileText className="w-4 h-4" /> 
-                                        <span>{docType === 'contract' ? 'Export Contract PDF (with 10% Retainage)' : 'Export Proposal PDF'}</span>
+                                        <span>{docType === 'contract' ? 'Export Contract PDF (with 10% Retainage)' : docType === 'fencing' ? 'Export Fencing Proposal PDF' : 'Export Proposal PDF'}</span>
                                     </button>
                                     <div className="flex justify-between items-center px-1 text-[11px]">
-                                        <span className="text-slate-400 font-medium">Also available:</span>
-                                        <button
-                                            type="button"
-                                            onClick={() => generatePDF(docType === 'contract' ? 'proposal' : 'contract')}
-                                            disabled={scopeOfWork.trim().length < 10}
-                                            className="text-cyan-600 hover:text-cyan-700 disabled:opacity-40 font-bold hover:underline cursor-pointer flex items-center gap-1"
-                                        >
-                                            {docType === 'contract' ? 'Export as Proposal PDF instead' : 'Export as Contract PDF instead'} →
-                                        </button>
+                                        <span className="text-slate-400 font-medium">Switch view:</span>
+                                        <div className="flex gap-2">
+                                            {docType !== 'fencing' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDocType('fencing')}
+                                                    disabled={scopeOfWork.trim().length < 10}
+                                                    className="text-teal-600 hover:text-teal-700 disabled:opacity-40 font-bold hover:underline cursor-pointer"
+                                                >
+                                                    Fencing Mode
+                                                </button>
+                                            )}
+                                            {docType !== 'proposal' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDocType('proposal')}
+                                                    disabled={scopeOfWork.trim().length < 10}
+                                                    className="text-cyan-600 hover:text-cyan-700 disabled:opacity-40 font-bold hover:underline cursor-pointer"
+                                                >
+                                                    Proposal Mode
+                                                </button>
+                                            )}
+                                            {docType !== 'contract' && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDocType('contract')}
+                                                    disabled={scopeOfWork.trim().length < 10}
+                                                    className="text-cyan-600 hover:text-cyan-700 disabled:opacity-40 font-bold hover:underline cursor-pointer"
+                                                >
+                                                    Contract Mode
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
                                 </div>
                             </div>
@@ -2179,7 +2437,7 @@ Return ONLY a valid JSON object matching this schema:
                                 <div className="flex flex-col items-center justify-center text-center py-10 border-2 border-dashed border-slate-100 rounded-2xl bg-slate-50/50">
                                     <Layers className="w-12 h-12 text-slate-200 mb-4" />
                                     <p className="text-slate-400 font-bold text-sm">
-                                        Ready to generate {docType === 'contract' ? 'Contract' : 'Proposal'}
+                                        Ready to generate {docType === 'contract' ? 'Contract' : docType === 'fencing' ? 'Fencing Proposal' : 'Proposal'}
                                     </p>
                                     <p className="text-slate-300 text-xs mt-1 px-6">Add sections then use AI or write manually</p>
                                 </div>
@@ -2194,10 +2452,10 @@ Return ONLY a valid JSON object matching this schema:
                                 disabled={isGenerating || (sections.length === 0 && (!currentDimensions || parseFloat(currentDimensions) === 0))}
                                 className="w-full mt-5 py-4 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl font-black uppercase tracking-widest flex items-center justify-center gap-3 shadow-lg shadow-cyan-600/20 transition-all active:scale-[0.98]"
                             >
-                                {isGenerating ? <Loader2 className="w-5 h-5 animate-spin" /> : (docType === 'contract' ? <FileCheck className="w-5 h-5" /> : <Bot className="w-5 h-5" />)}
+                                {isGenerating ? <Loader2 className="w-5 h-5 animate-spin" /> : (docType === 'contract' ? <FileCheck className="w-5 h-5" /> : docType === 'fencing' ? <ShieldCheck className="w-5 h-5" /> : <Bot className="w-5 h-5" />)}
                                 {isGenerating
-                                    ? (docType === 'contract' ? 'Drafting Contract...' : 'Drafting Proposal...')
-                                    : (docType === 'contract' ? 'Generate Contract with AI' : 'Generate with AI')}
+                                    ? (docType === 'contract' ? 'Drafting Contract...' : docType === 'fencing' ? 'Drafting Fencing Proposal...' : 'Drafting Proposal...')
+                                    : (docType === 'contract' ? 'Generate Contract with AI' : docType === 'fencing' ? 'Generate Fencing Proposal with AI' : 'Generate with AI')}
                             </button>
                         )}
 

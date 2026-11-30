@@ -94,12 +94,23 @@ export const BOATLIFT_ITEMS: PricingItem[] = [
     { id: 'machinery_lift', label: 'Mobilization & Equipment', price: 3000.00, category: 'fee', isDefault: true, unit: 'fixed' },
 ];
 
+// --- FENCE ITEMS (Linear Feet) ---
+export const FENCE_ITEMS: PricingItem[] = [
+    { id: 'chain_link', label: 'Chain Link Fence', price: 25.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'chain_link_6ft', label: 'Chain Link 6ft', price: 32.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'wood_fence_6ft', label: 'Wood Fence 6ft', price: 35.00, category: 'material', isDefault: true, unit: 'lf' },
+    { id: 'vinyl_fence_6ft', label: 'Vinyl Fence 6ft', price: 43.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'demolition_fence', label: 'Demolition Fence', price: 5.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'aluminum_fence_4ft', label: 'Aluminum Fence 4ft', price: 35.00, category: 'material', isDefault: false, unit: 'lf' },
+];
+
 export const DEFAULT_CATALOG: Record<string, PricingItem[]> = {
     "Pier / Dock": DOCK_ITEMS,
     "Floating Dock": FLOATING_DOCK_ITEMS,
     "Bulkhead": BULKHEAD_ITEMS,
     "Boat Lift": BOATLIFT_ITEMS,
-    "Rip-Rap / Erosion Control": RIP_RAP_ITEMS
+    "Rip-Rap / Erosion Control": RIP_RAP_ITEMS,
+    "Fence": FENCE_ITEMS
 };
 
 export const getDefaultCatalog = (): Record<string, PricingItem[]> => {
