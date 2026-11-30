@@ -13,11 +13,25 @@ import Schedule from './components/Schedule.tsx';
 import CompletedProjects from './components/CompletedProjects.tsx';
 import ActiveProjects from './components/ActiveProjects.tsx';
 import PendingProjects from './components/PendingProjects.tsx';
-import { User, Project, Payment, Invoice, View, Expense, ExpenseCategory, Crew, Assignment } from './types.ts';
-import { HardDrive, ShieldCheck, Menu, RotateCw } from 'lucide-react';
+import { User, Project, Payment, Invoice, View, Expense, ExpenseCategory, Crew, Assignment, Division, getProjectDivision } from './types.ts';
+import { HardDrive, ShieldCheck, Menu, RotateCw, Anchor } from 'lucide-react';
 import { supabase } from './src/supabaseClient';
 
 const App: React.FC = () => {
+  const [currentDivision, setCurrentDivision] = useState<Division>(() => {
+    try {
+      const saved = localStorage.getItem('cva_active_division');
+      return (saved as Division) || 'marine';
+    } catch {
+      return 'marine';
+    }
+  });
+
+  const handleDivisionChange = (div: Division) => {
+    setCurrentDivision(div);
+    localStorage.setItem('cva_active_division', div);
+  };
+
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     try {
       const saved = localStorage.getItem('cva_logged_user');
@@ -120,7 +134,8 @@ const App: React.FC = () => {
           paidAmount: parseFloat(p.paidAmount),
           totalExpenses: calculatedTotalExpenses, // Use calculated sum instead of potentially stale DB column
           profit: parseFloat(p.totalAmount) - calculatedTotalExpenses, // Recalculate profit
-          expensesList: projectExpenses
+          expensesList: projectExpenses,
+          division: getProjectDivision(p)
         };
       });
 
@@ -582,15 +597,17 @@ const App: React.FC = () => {
 
   const handleSaveNewContract = async (project: Project) => {
     setIsSyncing(true);
+    const div = project.division || (currentDivision === 'fencing' ? 'fencing' : 'marine');
     const newProject = {
       ...project,
+      division: div,
       id: Math.random().toString(36).substring(2, 9),
       balance: project.totalAmount,
       paidAmount: 0,
       totalExpenses: 0,
       profit: project.totalAmount,
       pipelineStage: 'NEW LEAD',
-      pm_data: '{}'
+      pm_data: JSON.stringify({ division: div })
     };
     // remove originalAmount if not in DB schema or ensure schema has it. 
     // Schema in db_setup.sql doesn't have originalAmount.
@@ -598,7 +615,15 @@ const App: React.FC = () => {
 
     try {
       const { error } = await supabase.from('cva_projects').insert([dbProject]);
-      if (error) throw error;
+      if (error) {
+        if (error.message && error.message.toLowerCase().includes('division')) {
+          const { division, ...withoutDivision } = dbProject;
+          const { error: retryError } = await supabase.from('cva_projects').insert([withoutDivision]);
+          if (retryError) throw retryError;
+        } else {
+          throw error;
+        }
+      }
       await fetchData();
       setActiveView('Project Search');
     } catch (err: any) {
@@ -611,8 +636,24 @@ const App: React.FC = () => {
   const handleCreatePMProject = async (projectData: any) => {
     setIsSyncing(true);
     try {
-      const { error } = await supabase.from('cva_projects').insert([projectData]);
-      if (error) throw error;
+      const div = projectData.division || (currentDivision === 'fencing' ? 'fencing' : 'marine');
+      const dataWithDiv = {
+        ...projectData,
+        division: div,
+        pm_data: typeof projectData.pm_data === 'string'
+          ? JSON.stringify({ ...JSON.parse(projectData.pm_data || '{}'), division: div })
+          : JSON.stringify({ ...(projectData.pm_data || {}), division: div })
+      };
+      const { error } = await supabase.from('cva_projects').insert([dataWithDiv]);
+      if (error) {
+        if (error.message && error.message.toLowerCase().includes('division')) {
+          const { division, ...withoutDivision } = dataWithDiv;
+          const { error: retryError } = await supabase.from('cva_projects').insert([withoutDivision]);
+          if (retryError) throw retryError;
+        } else {
+          throw error;
+        }
+      }
       await fetchData();
     } catch (err: any) {
       alert("Error creating lead/project: " + err.message);
@@ -785,28 +826,74 @@ const App: React.FC = () => {
         userName={currentUser?.name || 'Administrator'}
         isOpen={isSidebarOpen}
         onClose={() => setIsSidebarOpen(false)}
+        currentDivision={currentDivision}
+        onDivisionChange={handleDivisionChange}
       />
 
       <main className="md:ml-64 p-4 md:p-10 min-h-screen transition-all duration-300">
-        <header className="flex justify-between items-center mb-8 md:mb-10">
+        <header className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-8 md:mb-10">
           <div className="flex items-center gap-4">
             <button onClick={() => setIsSidebarOpen(true)} className="md:hidden p-2 bg-white rounded-xl shadow-sm text-slate-600">
               <Menu className="w-6 h-6" />
             </button>
             <div>
-              <h1 className="text-2xl md:text-3xl font-black text-[#0a192f] uppercase italic tracking-tighter leading-none">{activeView}</h1>
-              <p className="text-[10px] font-black text-cyan-600 uppercase tracking-widest mt-1 md:mt-2 hidden md:block">Marine Operations Control</p>
+              <div className="flex items-center gap-2.5">
+                <h1 className="text-2xl md:text-3xl font-black text-[#0a192f] uppercase italic tracking-tighter leading-none">{activeView}</h1>
+                <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider ${
+                  currentDivision === 'fencing'
+                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                    : 'bg-cyan-100 text-cyan-800 border border-cyan-300'
+                }`}>
+                  {currentDivision === 'fencing' ? 'Coastal VA Fencing' : 'Marine Construction'}
+                </span>
+              </div>
+              <p className={`text-[10px] font-black uppercase tracking-widest mt-1 hidden md:block ${
+                currentDivision === 'fencing' ? 'text-emerald-600' : 'text-cyan-600'
+              }`}>
+                {currentDivision === 'fencing' ? 'Fencing Operations Control • 100% Fully Insured' : 'Marine Operations Control • VA Class A Lic #2705188660'}
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-3">
+
+          <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-between md:justify-end">
+            {/* Division Switcher */}
+            <div className="flex items-center bg-white p-1 rounded-2xl shadow-sm border border-slate-200">
+              <button
+                type="button"
+                onClick={() => handleDivisionChange('marine')}
+                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                  currentDivision === 'marine'
+                    ? 'bg-[#0a192f] text-cyan-400 shadow-md scale-[1.02]'
+                    : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <Anchor className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Marine Construction</span>
+                <span className="sm:hidden">Marine</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDivisionChange('fencing')}
+                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                  currentDivision === 'fencing'
+                    ? 'bg-gradient-to-r from-emerald-600 to-teal-700 text-white shadow-md scale-[1.02]'
+                    : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Coastal VA Fencing</span>
+                <span className="sm:hidden">Fencing</span>
+              </button>
+            </div>
+
             <button 
               onClick={() => fetchData(false)}
               disabled={isSyncing}
               title="Click to refresh data now"
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-xl border text-[9px] font-black uppercase tracking-widest transition-all hover:bg-slate-200 cursor-pointer ${syncError ? 'bg-red-100 border-red-200 text-red-600' : 'bg-slate-100 border-slate-200 text-slate-600'}`}
+              className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-[9px] font-black uppercase tracking-widest transition-all hover:bg-slate-200 cursor-pointer ${syncError ? 'bg-red-100 border-red-200 text-red-600' : 'bg-slate-100 border-slate-200 text-slate-600'}`}
             >
               <RotateCw className={`w-3 h-3 ${isSyncing ? 'animate-spin text-cyan-600' : (syncError ? 'text-red-500' : 'text-emerald-500')}`} />
-              {isSyncing ? 'SYNCING...' : (syncError ? 'SYNC ERROR' : 'LIVE SYNC ACTIVE')}
+              {isSyncing ? 'SYNCING...' : (syncError ? 'SYNC ERROR' : 'LIVE SYNC')}
             </button>
           </div>
         </header>
@@ -822,168 +909,189 @@ const App: React.FC = () => {
           </div>
         )}
 
-        {isRestrictedUser ? (
-          <Schedule
-            projects={projects}
-            crews={crews}
-            assignments={assignments}
-            onUpdateDates={handleUpdateProjectDates}
-            onAddCrew={handleAddCrew}
-            onAddAssignment={handleAddAssignment}
-            onDeleteAssignment={handleDeleteAssignment}
-            onClearAllAssignments={handleClearAllAssignments}
-            onCreatePMProject={handleCreatePMProject}
-            onUpdateProjectPM={handleUpdateProjectPM}
-            onDeleteProject={handleDeleteProject}
-            zapierWebhookUrl={zapierWebhookUrl}
-            onUpdateWebhookUrl={handleUpdateWebhookUrl}
-          />
-        ) : (
-          <>
-            {activeView === 'Home' && <Dashboard projects={projects} payments={payments} invoices={invoices} />}
+        {/* Computed filtered datasets strictly by current division */}
+        {(() => {
+          const filteredProjects = projects.filter(p => {
+            if (currentDivision === 'all') return true;
+            return (p.division || getProjectDivision(p)) === currentDivision;
+          });
 
-            {activeView === 'Invoices' && (
-              <InvoiceView
-                projects={projects}
-                invoices={invoices}
-                initialInvoice={selectedInvoiceForView}
-                initialProject={selectedProjectForInvoice}
-                onGenerateInvoice={handleGenerateInvoice}
-                onAddPayment={(pid, invId) => {
-                  const p = projects.find(proj => proj.id === pid);
-                  if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
-                }}
-                onDeleteInvoice={handleDeleteInvoice}
-                onClose={() => {
-                  setSelectedInvoiceForView(null);
-                  setSelectedProjectForInvoice(null);
-                  setActiveView('Invoices');
-                }}
-              />
-            )}
+          const filteredProjectIds = new Set(filteredProjects.map(p => p.id));
 
-            {activeView === 'Project Search' && (
-              <ProjectSearch
-                projects={projects}
-                invoices={invoices}
-                onAddPayment={(pid, invId) => {
-                  const p = projects.find(proj => proj.id === pid);
-                  if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
-                }}
-                onAddExpense={handleAddExpense}
-                onUpdateExpense={handleUpdateExpense}
-                onDeleteExpense={handleDeleteExpense}
-                onChangeOrder={handleChangeOrder}
-                onPrintInvoice={(inv) => navigateToInvoice(undefined, inv)}
-                onViewDetails={() => { }}
-                onGenerateNewInvoice={(p) => navigateToInvoice(p, undefined)}
-                onDeleteInvoice={handleDeleteInvoice}
-              />
-            )}
+          const filteredInvoices = invoices.filter(inv => {
+            if (currentDivision === 'all') return true;
+            return filteredProjectIds.has(inv.projectId);
+          });
 
-            {activeView === 'Completed Projects' && (
-              <CompletedProjects
-                projects={projects}
-                invoices={invoices}
-                payments={payments}
-                onUpdateExpense={handleUpdateExpense}
-                onDeleteExpense={handleDeleteExpense}
-              />
-            )}
+          const filteredPayments = payments.filter(pay => {
+            if (currentDivision === 'all') return true;
+            return filteredProjectIds.has(pay.projectId);
+          });
 
-            {activeView === 'Active Projects' && (
-              <ActiveProjects
-                projects={projects}
-                invoices={invoices}
-                payments={payments}
-                onAddPayment={(pid, invId) => {
-                  const p = projects.find(proj => proj.id === pid);
-                  if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
-                }}
-                onAddExpense={handleAddExpense}
-                onUpdateExpense={handleUpdateExpense}
-                onDeleteExpense={handleDeleteExpense}
-                onChangeOrder={handleChangeOrder}
-                onGenerateNewInvoice={(p) => navigateToInvoice(p, undefined)}
-                onMoveToSigned={handleMoveToSigned}
-                onMoveToFinished={handleMoveToFinished}
-              />
-            )}
+          return isRestrictedUser ? (
+            <Schedule
+              projects={filteredProjects}
+              crews={crews}
+              assignments={assignments}
+              onUpdateDates={handleUpdateProjectDates}
+              onAddCrew={handleAddCrew}
+              onAddAssignment={handleAddAssignment}
+              onDeleteAssignment={handleDeleteAssignment}
+              onClearAllAssignments={handleClearAllAssignments}
+              onCreatePMProject={handleCreatePMProject}
+              onUpdateProjectPM={handleUpdateProjectPM}
+              onDeleteProject={handleDeleteProject}
+              zapierWebhookUrl={zapierWebhookUrl}
+              onUpdateWebhookUrl={handleUpdateWebhookUrl}
+            />
+          ) : (
+            <>
+              {activeView === 'Home' && <Dashboard projects={filteredProjects} payments={filteredPayments} invoices={filteredInvoices} />}
 
-            {(activeView === 'Sign Contracts' || activeView === 'Pending Projects') && (
-              <PendingProjects
-                projects={projects}
-                invoices={invoices}
-                payments={payments}
-                onAddPayment={(pid, invId) => {
-                  const p = projects.find(proj => proj.id === pid);
-                  if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
-                }}
-                onAddExpense={handleAddExpense}
-                onUpdateExpense={handleUpdateExpense}
-                onDeleteExpense={handleDeleteExpense}
-                onChangeOrder={handleChangeOrder}
-                onGenerateNewInvoice={(p) => navigateToInvoice(p, undefined)}
-                onMoveToActive={handleMoveToActive}
-              />
-            )}
+              {activeView === 'Invoices' && (
+                <InvoiceView
+                  projects={filteredProjects}
+                  invoices={filteredInvoices}
+                  currentDivision={currentDivision}
+                  initialInvoice={selectedInvoiceForView}
+                  initialProject={selectedProjectForInvoice}
+                  onGenerateInvoice={handleGenerateInvoice}
+                  onAddPayment={(pid, invId) => {
+                    const p = projects.find(proj => proj.id === pid);
+                    if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
+                  }}
+                  onDeleteInvoice={handleDeleteInvoice}
+                  onClose={() => {
+                    setSelectedInvoiceForView(null);
+                    setSelectedProjectForInvoice(null);
+                    setActiveView('Invoices');
+                  }}
+                />
+              )}
 
-            {activeView === 'New Contract' && (
-              <NewContract
-                onSave={handleSaveNewContract}
-                onCancel={() => setActiveView('Home')}
-              />
-            )}
+              {activeView === 'Project Search' && (
+                <ProjectSearch
+                  projects={filteredProjects}
+                  invoices={filteredInvoices}
+                  onAddPayment={(pid, invId) => {
+                    const p = projects.find(proj => proj.id === pid);
+                    if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
+                  }}
+                  onAddExpense={handleAddExpense}
+                  onUpdateExpense={handleUpdateExpense}
+                  onDeleteExpense={handleDeleteExpense}
+                  onChangeOrder={handleChangeOrder}
+                  onPrintInvoice={(inv) => navigateToInvoice(undefined, inv)}
+                  onViewDetails={() => { }}
+                  onGenerateNewInvoice={(p) => navigateToInvoice(p, undefined)}
+                  onDeleteInvoice={handleDeleteInvoice}
+                />
+              )}
 
-            {activeView === 'Payments Made' && <PaymentsMade payments={payments} projects={projects} />}
+              {activeView === 'Completed Projects' && (
+                <CompletedProjects
+                  projects={filteredProjects}
+                  invoices={filteredInvoices}
+                  payments={filteredPayments}
+                  onUpdateExpense={handleUpdateExpense}
+                  onDeleteExpense={handleDeleteExpense}
+                />
+              )}
 
-            {activeView === 'Quotes' && (
-              <ErrorBoundary viewName="AI Estimator">
-                <QuoteGenerator />
-              </ErrorBoundary>
-            )}
+              {activeView === 'Active Projects' && (
+                <ActiveProjects
+                  projects={filteredProjects}
+                  invoices={filteredInvoices}
+                  payments={filteredPayments}
+                  onAddPayment={(pid, invId) => {
+                    const p = projects.find(proj => proj.id === pid);
+                    if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
+                  }}
+                  onAddExpense={handleAddExpense}
+                  onUpdateExpense={handleUpdateExpense}
+                  onDeleteExpense={handleDeleteExpense}
+                  onChangeOrder={handleChangeOrder}
+                  onGenerateNewInvoice={(p) => navigateToInvoice(p, undefined)}
+                  onMoveToSigned={handleMoveToSigned}
+                  onMoveToFinished={handleMoveToFinished}
+                />
+              )}
 
-            {activeView === 'User Management' && (
-              <UserManagement
-                users={users}
-                projects={projects}
-                payments={payments}
-                invoices={invoices}
-                onAddUser={async (u) => {
-                  const newUser = { ...u, id: Math.random().toString(36).substring(2, 9), createdAt: new Date().toISOString() };
-                  await supabase.from('cva_users').insert([newUser]);
-                  fetchData();
-                }}
-                onDeleteUser={async (id) => {
-                  await supabase.from('cva_users').delete().eq('id', id);
-                  fetchData();
-                }}
-                onImportData={(data) => {
-                  // Not implemented for direct supabase yet
-                  alert("Import not supported in Direct Mode.");
-                }}
-              />
-            )}
+              {(activeView === 'Sign Contracts' || activeView === 'Pending Projects') && (
+                <PendingProjects
+                  projects={filteredProjects}
+                  invoices={filteredInvoices}
+                  payments={filteredPayments}
+                  onAddPayment={(pid, invId) => {
+                    const p = projects.find(proj => proj.id === pid);
+                    if (p) setSelectedProjectForPayment({ project: p, invoiceId: invId });
+                  }}
+                  onAddExpense={handleAddExpense}
+                  onUpdateExpense={handleUpdateExpense}
+                  onDeleteExpense={handleDeleteExpense}
+                  onChangeOrder={handleChangeOrder}
+                  onGenerateNewInvoice={(p) => navigateToInvoice(p, undefined)}
+                  onMoveToActive={handleMoveToActive}
+                />
+              )}
 
-            {activeView === 'Schedule' && (
-              <Schedule
-                projects={projects}
-                crews={crews}
-                assignments={assignments}
-                onUpdateDates={handleUpdateProjectDates}
-                onAddCrew={handleAddCrew}
-                onAddAssignment={handleAddAssignment}
-                onDeleteAssignment={handleDeleteAssignment}
-                onClearAllAssignments={handleClearAllAssignments}
-                onCreatePMProject={handleCreatePMProject}
-                onUpdateProjectPM={handleUpdateProjectPM}
-                onDeleteProject={handleDeleteProject}
-                zapierWebhookUrl={zapierWebhookUrl}
-                onUpdateWebhookUrl={handleUpdateWebhookUrl}
-              />
-            )}
-          </>
-        )}
+              {activeView === 'New Contract' && (
+                <NewContract
+                  currentDivision={currentDivision}
+                  onSave={handleSaveNewContract}
+                  onCancel={() => setActiveView('Home')}
+                />
+              )}
+
+              {activeView === 'Payments Made' && <PaymentsMade payments={filteredPayments} projects={filteredProjects} />}
+
+              {activeView === 'Quotes' && (
+                <ErrorBoundary viewName="AI Estimator">
+                  <QuoteGenerator activeDivision={currentDivision} />
+                </ErrorBoundary>
+              )}
+
+              {activeView === 'User Management' && (
+                <UserManagement
+                  users={users}
+                  projects={filteredProjects}
+                  payments={filteredPayments}
+                  invoices={filteredInvoices}
+                  onAddUser={async (u) => {
+                    const newUser = { ...u, id: Math.random().toString(36).substring(2, 9), createdAt: new Date().toISOString() };
+                    await supabase.from('cva_users').insert([newUser]);
+                    fetchData();
+                  }}
+                  onDeleteUser={async (id) => {
+                    await supabase.from('cva_users').delete().eq('id', id);
+                    fetchData();
+                  }}
+                  onImportData={(data) => {
+                    alert("Import not supported in Direct Mode.");
+                  }}
+                />
+              )}
+
+              {activeView === 'Schedule' && (
+                <Schedule
+                  projects={filteredProjects}
+                  crews={crews}
+                  assignments={assignments}
+                  onUpdateDates={handleUpdateProjectDates}
+                  onAddCrew={handleAddCrew}
+                  onAddAssignment={handleAddAssignment}
+                  onDeleteAssignment={handleDeleteAssignment}
+                  onClearAllAssignments={handleClearAllAssignments}
+                  onCreatePMProject={handleCreatePMProject}
+                  onUpdateProjectPM={handleUpdateProjectPM}
+                  onDeleteProject={handleDeleteProject}
+                  zapierWebhookUrl={zapierWebhookUrl}
+                  onUpdateWebhookUrl={handleUpdateWebhookUrl}
+                />
+              )}
+            </>
+          );
+        })()}
       </main>
     </div>
   );

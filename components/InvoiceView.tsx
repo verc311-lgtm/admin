@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { FileText, ArrowLeft, Printer, Anchor, X, FileDown, Loader2, Save, CheckCircle2, Search, DollarSign, Clock, AlertCircle, Percent, RotateCcw, Trash2 } from 'lucide-react';
-import { Project, Invoice } from '../types';
+import { FileText, ArrowLeft, Printer, Anchor, X, FileDown, Loader2, Save, CheckCircle2, Search, DollarSign, Clock, AlertCircle, Percent, RotateCcw, Trash2, ShieldCheck } from 'lucide-react';
+import { Project, Invoice, Division, getProjectDivision } from '../types';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 
@@ -25,8 +25,12 @@ export const buildScopeDescription = (
   proj: Project,
   amount: number,
   allInvoices: Invoice[],
-  baseWorkNote: string = 'Marine construction services and progress implementation.'
+  baseWorkNote?: string
 ): string => {
+  const isFencing = getProjectDivision(proj) === 'fencing';
+  const defaultNote = isFencing ? 'Fencing installation services and progress implementation.' : 'Marine construction services and progress implementation.';
+  const cleanNote = (baseWorkNote && baseWorkNote.trim()) ? baseWorkNote.trim() : defaultNote;
+
   const projInvoices = allInvoices
     .filter(inv => inv.projectId === proj.id)
     .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
@@ -51,8 +55,6 @@ export const buildScopeDescription = (
     payLabel = `Payment #${payNum} (${pctStr} Progress Draw)`;
   }
 
-  const cleanNote = baseWorkNote.trim() ? baseWorkNote.trim() : 'Marine construction services and progress implementation.';
-
   const remainingLine = remaining <= 0
     ? `Remaining balance pending to collect: 0% ($0.00 - Paid in Full upon receipt).`
     : `Remaining balance pending to collect: ${remPctStr} ($${remaining.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}).`;
@@ -65,18 +67,24 @@ interface InvoiceViewProps {
   invoices: Invoice[];
   initialInvoice?: Invoice | null;
   initialProject?: Project | null;
+  currentDivision?: Division;
   onGenerateInvoice: (invoice: Omit<Invoice, 'id'>) => void;
   onAddPayment: (projectId: string, invoiceId: string) => void;
   onDeleteInvoice?: (invoiceId: string) => void;
   onClose?: () => void;
 }
 
-const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialInvoice, initialProject, onGenerateInvoice, onAddPayment, onDeleteInvoice, onClose }) => {
+const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialInvoice, initialProject, currentDivision = 'marine', onGenerateInvoice, onAddPayment, onDeleteInvoice, onClose }) => {
+  const isFencingDivision = currentDivision === 'fencing';
+  const defaultBaseNote = isFencingDivision 
+    ? 'Fencing installation services and progress implementation.' 
+    : 'Marine construction services and progress implementation.';
+
   const [selectedProject, setSelectedProject] = useState<Project | null>(initialProject || null);
   const [invoiceAmount, setInvoiceAmount] = useState<number>(initialProject ? initialProject.balance : 0);
   const [invoicePercentInput, setInvoicePercentInput] = useState<string>('');
-  const [workNote, setWorkNote] = useState<string>('Marine construction services and progress implementation.');
-  const [invoiceDescription, setInvoiceDescription] = useState<string>('Marine construction services and progress implementation.');
+  const [workNote, setWorkNote] = useState<string>(defaultBaseNote);
+  const [invoiceDescription, setInvoiceDescription] = useState<string>(defaultBaseNote);
   const [showPreview, setShowPreview] = useState(false);
   const [historicalInvoice, setHistoricalInvoice] = useState<Invoice | null>(initialInvoice || null);
   const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
@@ -101,7 +109,7 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
         const total = getProjectContractTotal(project);
         const pct = total > 0 ? Math.round(((initialInvoice.amount / total) * 100) * 10) / 10 : 0;
         setInvoicePercentInput(pct > 0 ? pct.toString() : '');
-        setInvoiceDescription(initialInvoice.description || 'Marine construction services and progress implementation.');
+        setInvoiceDescription(initialInvoice.description || defaultBaseNote);
         setHistoricalInvoice(initialInvoice);
         setSavedInvoiceNumber(initialInvoice.invoiceNumber);
         setShowPreview(true);
@@ -117,7 +125,8 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
         setInvoiceAmount(defaultAmount);
         const defaultPct = total > 0 ? Math.round(((defaultAmount / total) * 100) * 10) / 10 : 100;
         setInvoicePercentInput(defaultPct.toString());
-        const defaultNote = 'Marine construction services and progress implementation.';
+        const isFenceProj = getProjectDivision(initialProject) === 'fencing' || isFencingDivision;
+        const defaultNote = isFenceProj ? 'Fencing installation services and progress implementation.' : 'Marine construction services and progress implementation.';
         setWorkNote(defaultNote);
         setInvoiceDescription(buildScopeDescription(initialProject, defaultAmount, invoices, defaultNote));
         setSavedInvoiceNumber('');
@@ -225,17 +234,22 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
   const handleSaveInvoice = () => {
     if (!selectedProject || isSaved) return;
 
+    const isFencingProject = getProjectDivision(selectedProject) === 'fencing' || currentDivision === 'fencing';
+    const prefix = isFencingProject ? 'CVF' : 'CVA';
+
     // Sequential Invoice Number Logic
+    const regex = new RegExp(`^${prefix}-(\\d+)`, 'i');
     const existingNumbers = invoices
       .map(inv => {
-        const match = inv.invoiceNumber.match(/CVA-(\d+)/);
+        const match = inv.invoiceNumber.match(regex);
         return match ? parseInt(match[1]) : 0;
       })
-      .filter(num => !isNaN(num));
+      .filter(num => !isNaN(num) && num > 0);
 
-    const maxNum = existingNumbers.length > 0 ? Math.max(...existingNumbers) : 10000;
+    const defaultMin = isFencingProject ? 1000 : 10000;
+    const maxNum = existingNumbers.length > 0 ? Math.max(...existingNumbers) : defaultMin;
     const nextNum = maxNum + 1;
-    const invNum = `CVA-${nextNum}`;
+    const invNum = `${prefix}-${nextNum}`;
 
     onGenerateInvoice({
       projectId: selectedProject.id,
@@ -244,7 +258,8 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
       amount: invoiceAmount,
       date: new Date().toISOString().split('T')[0],
       status: 'Sent',
-      description: invoiceDescription
+      description: invoiceDescription,
+      division: isFencingProject ? 'fencing' : 'marine'
     });
     setIsSaved(true);
     setSavedInvoiceNumber(invNum);
@@ -268,6 +283,7 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
       const doc = new jsPDF();
       const pageWidth = doc.internal.pageSize.getWidth();
       const project = selectedProject || projects.find(p => p.id === historicalInvoice?.projectId) || { name: 'Unknown Project', client: 'Unknown Client' } as Project;
+      const isFencingProject = getProjectDivision(project) === 'fencing' || currentDivision === 'fencing';
 
       // Calculate invoice sequence number dynamically
       const projectInvoices = invoices
@@ -295,19 +311,35 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
       doc.setFont("helvetica", "bold");
       doc.text("COASTAL VA", 20, 24);
 
-      // Sub-logo Text (Cyan/Uppercase)
-      doc.setTextColor(14, 165, 233); // cyan-500
-      doc.setFontSize(8);
-      doc.setFont("helvetica", "bold");
-      doc.text("MARINE CONSTRUCTION", 20, 29);
+      if (isFencingProject) {
+        // Sub-logo Text (Emerald/Uppercase)
+        doc.setTextColor(16, 185, 129); // emerald-500
+        doc.setFontSize(8);
+        doc.setFont("helvetica", "bold");
+        doc.text("FENCING", 20, 29);
 
-      // Company info details below logo (Y = 36)
-      doc.setTextColor(148, 163, 184); // slate-400
-      doc.setFontSize(7.5);
-      doc.setFont("helvetica", "bold");
-      doc.text("CHESAPEAKE, VIRGINIA", 20, 36);
-      doc.text("MARINE CONSTRUCTION", 20, 40);
-      doc.text("WWW.COVAMARINECONSTRUCTION.COM", 20, 44);
+        // Company info details below logo (Y = 36)
+        doc.setTextColor(148, 163, 184); // slate-400
+        doc.setFontSize(7.5);
+        doc.setFont("helvetica", "bold");
+        doc.text("CHESAPEAKE, VIRGINIA", 20, 36);
+        doc.text("100% FULLY INSURED", 20, 40);
+        doc.text("RESIDENTIAL & COMMERCIAL FENCING", 20, 44);
+      } else {
+        // Sub-logo Text (Cyan/Uppercase)
+        doc.setTextColor(14, 165, 233); // cyan-500
+        doc.setFontSize(8);
+        doc.setFont("helvetica", "bold");
+        doc.text("MARINE CONSTRUCTION", 20, 29);
+
+        // Company info details below logo (Y = 36)
+        doc.setTextColor(148, 163, 184); // slate-400
+        doc.setFontSize(7.5);
+        doc.setFont("helvetica", "bold");
+        doc.text("CHESAPEAKE, VIRGINIA", 20, 36);
+        doc.text("MARINE CONSTRUCTION", 20, 40);
+        doc.text("WWW.COVAMARINECONSTRUCTION.COM", 20, 44);
+      }
 
       // --- INVOICE INFO (Right aligned) ---
       doc.setTextColor(241, 245, 249); // slate-100/200 for watermarked big title
@@ -340,8 +372,12 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
       doc.text(dateText, pageWidth - 20, 53, { align: 'right' });
 
       // --- BILL TO ACCENT SECTION ---
-      // Accent cyan block
-      doc.setFillColor(14, 165, 233);
+      // Accent block
+      if (isFencingProject) {
+        doc.setFillColor(16, 185, 129);
+      } else {
+        doc.setFillColor(14, 165, 233);
+      }
       doc.rect(20, 68, 2, 22, 'F');
 
       doc.setTextColor(148, 163, 184); // slate-400
@@ -400,7 +436,9 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
       doc.setFontSize(7.5);
       doc.setFont("helvetica", "bold");
       doc.setTextColor(148, 163, 184); // slate-400
-      const noteText = "PLEASE REFERENCE THE INVOICE NUMBER IN YOUR PAYMENT. COASTAL VA APPRECIATES YOUR BUSINESS AND TRUST IN OUR ENGINEERING.";
+      const noteText = isFencingProject
+        ? "PLEASE REFERENCE THE INVOICE NUMBER IN YOUR PAYMENT. COASTAL VA FENCING APPRECIATES YOUR BUSINESS."
+        : "PLEASE REFERENCE THE INVOICE NUMBER IN YOUR PAYMENT. COASTAL VA APPRECIATES YOUR BUSINESS AND TRUST IN OUR ENGINEERING.";
       const lines = doc.splitTextToSize(noteText, 85);
       doc.text(lines, 20, cardY + 6);
 
@@ -414,7 +452,11 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
 
       doc.setFontSize(8);
       doc.setFont("helvetica", "bold");
-      doc.setTextColor(14, 165, 233); // cyan-600
+      if (isFencingProject) {
+        doc.setTextColor(16, 185, 129); // emerald-600
+      } else {
+        doc.setTextColor(14, 165, 233); // cyan-600
+      }
       doc.text("TOTAL DUE", pageWidth - 80, cardY + 9);
 
       doc.setFontSize(20);
@@ -427,9 +469,15 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
       doc.setTextColor(148, 163, 184);
       doc.setFont("helvetica", "italic");
       const footerY = doc.internal.pageSize.getHeight() - 15;
-      doc.text("Thank you for your business. Please make checks payable to Coastal VA Marine Construction.", pageWidth / 2, footerY, { align: 'center' });
+      const footerMsg = isFencingProject
+        ? "Thank you for your business. Please make checks payable to Coastal VA Fencing • 100% Fully Insured."
+        : "Thank you for your business. Please make checks payable to Coastal VA Marine Construction.";
+      doc.text(footerMsg, pageWidth / 2, footerY, { align: 'center' });
 
-      doc.save(`CoastalVA_Invoice_${invNumber}.pdf`);
+      const pdfName = isFencingProject
+        ? `CoastalVA_Fencing_Invoice_${invNumber}.pdf`
+        : `CoastalVA_Invoice_${invNumber}.pdf`;
+      doc.save(pdfName);
     } catch (error) {
       alert("Error generating PDF.");
     } finally {
@@ -559,6 +607,7 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
   // RENDER PREVIEW / CREATION VIEW
   if (showPreview && (selectedProject || historicalInvoice)) {
     const currentProject = selectedProject || projects.find(p => p.id === historicalInvoice?.projectId);
+    const isFencingProject = getProjectDivision(currentProject) === 'fencing' || currentDivision === 'fencing';
 
     // Calculate invoice sequence number dynamically
     const projectInvoices = invoices
@@ -613,12 +662,14 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
             <div>
               <div className="mb-6">
                 <h1 className="text-4xl font-black text-[#0a192f] italic uppercase tracking-tighter leading-none">COASTAL VA</h1>
-                <p className="text-[10px] font-black text-cyan-600 uppercase tracking-widest mt-1">Marine Construction</p>
+                <p className={`text-[10px] font-black uppercase tracking-widest mt-1 ${isFencingProject ? 'text-emerald-600' : 'text-cyan-600'}`}>
+                  {isFencingProject ? 'Fencing' : 'Marine Construction'}
+                </p>
               </div>
               <div className="text-[11px] font-bold text-slate-400 uppercase tracking-widest leading-relaxed">
                 Chesapeake, Virginia<br />
-                Marine Construction<br />
-                www.covamarineconstruction.com
+                {isFencingProject ? '100% Fully Insured' : 'Marine Construction'}<br />
+                {isFencingProject ? 'Residential & Commercial Fencing' : 'www.covamarineconstruction.com'}
               </div>
             </div>
             <div className="text-right">
@@ -634,7 +685,7 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
             </div>
           </div>
 
-          <div className="border-l-8 border-cyan-500 pl-8 py-2 mb-20">
+          <div className={`border-l-8 pl-8 py-2 mb-20 ${isFencingProject ? 'border-emerald-500' : 'border-cyan-500'}`}>
             <h3 className="text-[10px] font-black text-slate-400 uppercase mb-4 tracking-widest">Bill To:</h3>
             <p className="text-3xl font-black text-[#0a192f] uppercase leading-tight">{currentProject?.client}</p>
             <p className="text-xs font-bold text-slate-500 mt-2 italic">Project: {currentProject?.name}</p>
@@ -656,8 +707,9 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
                     {invoiceDescription}
                   </p>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Infrastructure installation, marine labor, and material procurement for project "{currentProject?.name}".
-                    Professional execution adhering to marine engineering safety standards.
+                    {isFencingProject
+                      ? `Professional fencing installation, site cleanup, and material procurement for project "${currentProject?.name}". All work executed to the highest quality standards.`
+                      : `Infrastructure installation, marine labor, and material procurement for project "${currentProject?.name}". Professional execution adhering to marine engineering safety standards.`}
                   </p>
                 </td>
                 <td className="py-14 text-right align-top">
@@ -670,12 +722,14 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
           <div className="flex justify-between items-end mt-auto pt-24 border-t border-slate-50">
             <div className="max-w-xs">
               <p className="text-[10px] text-slate-400 leading-relaxed uppercase font-bold">
-                Please reference the invoice number in your payment. Coastal VA appreciates your business and trust in our engineering.
+                {isFencingProject
+                  ? "Please reference the invoice number in your payment. Coastal VA Fencing appreciates your business."
+                  : "Please reference the invoice number in your payment. Coastal VA appreciates your business and trust in our engineering."}
               </p>
             </div>
             <div className="w-80 bg-slate-50 p-8 rounded-[2.5rem] border-2 border-slate-100 flex flex-col gap-2">
               <div className="flex justify-between items-center">
-                <span className="text-xs font-black uppercase text-cyan-600">Total Due</span>
+                <span className={`text-xs font-black uppercase ${isFencingProject ? 'text-emerald-600' : 'text-cyan-600'}`}>Total Due</span>
                 <span className="text-4xl font-black text-[#0a192f] italic tracking-tighter leading-none">${invoiceAmount.toLocaleString()}</span>
               </div>
               <div className="flex justify-between items-center text-[10px] text-slate-400 font-bold uppercase pt-2 border-t border-slate-200">

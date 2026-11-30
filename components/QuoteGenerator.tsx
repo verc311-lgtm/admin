@@ -25,7 +25,11 @@ interface QuoteSection {
     customLaborPrice?: number;
 }
 
-const QuoteGenerator: React.FC = () => {
+interface QuoteGeneratorProps {
+    activeDivision?: 'marine' | 'fencing' | 'all';
+}
+
+const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({ activeDivision }) => {
     const [apiKey, setApiKey] = useState(localStorage.getItem('openai_api_key') || '');
     const [showSettings, setShowSettings] = useState(false);
 
@@ -79,7 +83,7 @@ const QuoteGenerator: React.FC = () => {
     const [projectTitle, setProjectTitle] = useState('');
 
     const [sections, setSections] = useState<QuoteSection[]>([]);
-    const [currentType, setCurrentType] = useState(DEFAULT_PROJECT_TYPES[0]);
+    const [currentType, setCurrentType] = useState(() => activeDivision === 'fencing' ? 'Fence' : DEFAULT_PROJECT_TYPES[0]);
     const [currentDimensions, setCurrentDimensions] = useState('');
     const [currentSelectedItems, setCurrentSelectedItems] = useState<string[]>([]);
     const [currentDescription, setCurrentDescription] = useState('');
@@ -104,7 +108,19 @@ const QuoteGenerator: React.FC = () => {
     const fileInputRef = useRef<HTMLInputElement | null>(null);
 
     // Document Type: Proposal vs Contract vs Fencing
-    const [docType, setDocType] = useState<'proposal' | 'contract' | 'fencing'>('proposal');
+    const [docType, setDocType] = useState<'proposal' | 'contract' | 'fencing'>(() => activeDivision === 'fencing' ? 'fencing' : 'proposal');
+
+    useEffect(() => {
+        if (activeDivision === 'fencing') {
+            setDocType('fencing');
+            setCurrentType('Fence');
+        } else if (activeDivision === 'marine') {
+            setDocType('proposal');
+            if (currentType === 'Fence') {
+                setCurrentType(DEFAULT_PROJECT_TYPES[0]);
+            }
+        }
+    }, [activeDivision]);
 
     // Number to English Words Helper for Contract Documents
     const numberToEnglishWords = (amount: number): string => {

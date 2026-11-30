@@ -1,6 +1,6 @@
 
 import React from 'react';
-import { User } from '../types';
+import { User, Division } from '../types';
 import {
   Home,
   Calculator,
@@ -17,7 +17,9 @@ import {
   CheckCircle,
   TrendingUp,
   Clock,
-  FileCheck
+  FileCheck,
+  ShieldCheck,
+  Anchor
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -28,9 +30,11 @@ interface SidebarProps {
   isOpen: boolean;
   onClose: () => void;
   currentUser?: User | null;
+  currentDivision: Division;
+  onDivisionChange: (division: Division) => void;
 }
 
-const Sidebar: React.FC<SidebarProps> = ({ activeView, onViewChange, onLogout, userName, isOpen, onClose, currentUser }) => {
+const Sidebar: React.FC<SidebarProps> = ({ activeView, onViewChange, onLogout, userName, isOpen, onClose, currentUser, currentDivision, onDivisionChange }) => {
   const isRestrictedUser = currentUser && (
     currentUser.username.toLowerCase() === 'alex' || 
     currentUser.username.toLowerCase() === 'kelvin'
@@ -57,6 +61,8 @@ const Sidebar: React.FC<SidebarProps> = ({ activeView, onViewChange, onLogout, u
     return (name || 'A').split(' ').map(n => n[0]).join('').toUpperCase().substring(0, 2);
   };
 
+  const isFencing = currentDivision === 'fencing';
+
   return (
     <>
       {/* Mobile Overlay */}
@@ -70,17 +76,61 @@ const Sidebar: React.FC<SidebarProps> = ({ activeView, onViewChange, onLogout, u
       <div className={`w-64 bg-[#0a192f] h-screen flex flex-col text-white fixed left-0 top-0 shadow-2xl border-r border-cyan-900/30 overflow-y-auto z-50 print:hidden transition-transform duration-300 ease-in-out ${isOpen ? 'translate-x-0' : '-translate-x-full'} md:translate-x-0`}>
         <div className="p-6 flex items-center justify-between border-b border-cyan-900/30">
           <div className="flex items-center gap-3">
-            <div className="bg-cyan-500 p-1.5 rounded-lg">
-              <Fish className="w-5 h-5 text-[#0a192f]" />
+            <div className={`p-1.5 rounded-lg ${isFencing ? 'bg-gradient-to-br from-emerald-400 to-teal-500' : 'bg-cyan-500'}`}>
+              {isFencing ? (
+                <ShieldCheck className="w-5 h-5 text-[#0a192f]" />
+              ) : (
+                <Fish className="w-5 h-5 text-[#0a192f]" />
+              )}
             </div>
             <div className="flex flex-col">
-              <span className="font-bold text-sm tracking-tight leading-none text-cyan-400 uppercase">COASTAL VA</span>
-              <span className="text-[10px] font-medium text-gray-400 tracking-widest uppercase">Marine Construction</span>
+              <span className={`font-bold text-sm tracking-tight leading-none uppercase ${isFencing ? 'text-emerald-400' : 'text-cyan-400'}`}>
+                COASTAL VA
+              </span>
+              <span className="text-[10px] font-medium text-gray-400 tracking-widest uppercase">
+                {isFencing ? 'Fencing' : 'Marine Construction'}
+              </span>
             </div>
           </div>
           <button onClick={onClose} className="md:hidden text-white/50 hover:text-white">
             <X className="w-6 h-6" />
           </button>
+        </div>
+
+        {/* Company Switcher in Sidebar */}
+        <div className="p-3 border-b border-cyan-900/30 bg-black/20">
+          <div className="text-[9px] font-black uppercase text-gray-400 tracking-[0.2em] px-2 mb-2 flex justify-between items-center">
+            <span>Company Division</span>
+            <span className={`text-[8px] font-extrabold px-1.5 py-0.2 rounded ${isFencing ? 'bg-emerald-500/20 text-emerald-300' : 'bg-cyan-500/20 text-cyan-300'}`}>
+              Active
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 bg-black/40 p-1.5 rounded-2xl border border-white/10">
+            <button
+              type="button"
+              onClick={() => onDivisionChange('marine')}
+              className={`py-2 px-1 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                currentDivision === 'marine'
+                  ? 'bg-cyan-500 text-[#0a192f] shadow-lg shadow-cyan-500/20 font-black scale-[1.02]'
+                  : 'text-gray-400 hover:text-white hover:bg-white/5'
+              }`}
+            >
+              <Anchor className="w-3.5 h-3.5" />
+              <span>Marine</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onDivisionChange('fencing')}
+              className={`py-2 px-1 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                currentDivision === 'fencing'
+                  ? 'bg-gradient-to-r from-emerald-500 to-teal-500 text-white shadow-lg shadow-emerald-500/20 font-black scale-[1.02]'
+                  : 'text-gray-400 hover:text-white hover:bg-white/5'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Fencing</span>
+            </button>
+          </div>
         </div>
 
         <div className="px-6 py-8 flex flex-col items-center">

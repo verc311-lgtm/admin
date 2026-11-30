@@ -1,4 +1,6 @@
 
+export type Division = 'marine' | 'fencing' | 'all';
+
 export type PaymentMethod = 'Cash' | 'Bank Transfer' | 'Check' | 'Credit Card' | 'Zelle' | 'Discount';
 
 export interface Payment {
@@ -21,6 +23,7 @@ export interface Invoice {
   date: string;
   status: 'Draft' | 'Sent' | 'Paid';
   description?: string;
+  division?: 'marine' | 'fencing';
 }
 
 export interface User {
@@ -59,7 +62,27 @@ export interface Project {
   status: 'Draft' | 'Signed' | 'In Progress' | 'Active' | 'Finished';
   pipelineStage?: string;
   pm_data?: string;
+  division?: 'marine' | 'fencing';
 }
+
+export const getProjectDivision = (p: any): 'marine' | 'fencing' => {
+  if (!p) return 'marine';
+  if (p.division === 'fencing') return 'fencing';
+  if (p.division === 'marine') return 'marine';
+  if (p.pm_data) {
+    try {
+      const pm = typeof p.pm_data === 'string' ? JSON.parse(p.pm_data) : p.pm_data;
+      if (pm?.division === 'fencing') return 'fencing';
+      if (pm?.division === 'marine') return 'marine';
+      if (pm?.projectType && typeof pm.projectType === 'string' && pm.projectType.toLowerCase().includes('fence')) return 'fencing';
+      if (pm?.title && typeof pm.title === 'string' && /fence|fencing/i.test(pm.title)) return 'fencing';
+    } catch {}
+  }
+  if (p.name && /fence|fencing/i.test(p.name)) {
+    return 'fencing';
+  }
+  return 'marine';
+};
 
 export interface Crew {
   id: string;
