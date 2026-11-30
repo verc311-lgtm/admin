@@ -1047,7 +1047,10 @@ const App: React.FC = () => {
 
               {activeView === 'Quotes' && (
                 <ErrorBoundary viewName="AI Estimator">
-                  <QuoteGenerator activeDivision={currentDivision} />
+                  <QuoteGenerator 
+                    activeDivision={currentDivision} 
+                    onDivisionChange={handleDivisionChange}
+                  />
                 </ErrorBoundary>
               )}
 
