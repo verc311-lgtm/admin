@@ -1080,6 +1080,7 @@ const App: React.FC = () => {
                   projects={filteredProjects}
                   crews={crews}
                   assignments={assignments}
+                  activeDivision={currentDivision}
                   onUpdateDates={handleUpdateProjectDates}
                   onAddCrew={handleAddCrew}
                   onAddAssignment={handleAddAssignment}

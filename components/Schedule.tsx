@@ -1,19 +1,22 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { Project, Crew, Assignment } from '../types';
+import { Project, Crew, Assignment, Division, getProjectDivision } from '../types';
 import {
     LayoutDashboard, KanbanSquare, FolderOpen, CalendarDays,
     Users, FileText, Search, Plus, Trash2, Edit3, CheckSquare,
     DollarSign, Clock, MapPin, Phone, Mail, Award, ArrowRight,
     Upload, Download, FileUp, PlusCircle, CheckCircle2, AlertCircle,
-    UserCheck, ChevronLeft, ChevronRight, Check, Eye, X, Printer, Briefcase, Loader2, Filter
+    UserCheck, ChevronLeft, ChevronRight, Check, Eye, X, Printer, Briefcase, Loader2, Filter,
+    PenTool, ShieldCheck
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import FenceSketchModal, { FenceSketchData } from './FenceSketchModal';
 
 interface ScheduleProps {
     projects: Project[];
     crews: Crew[];
     assignments: Assignment[];
+    activeDivision?: Division;
     onUpdateDates: (projectId: string, startDate: string, endDate: string | undefined) => void;
     onAddAssignment: (assignment: Omit<Assignment, 'id'>) => void;
     onDeleteAssignment: (id: string) => void;
@@ -63,6 +66,17 @@ const PROJECT_TYPES = [
     'Retaining Wall',
     'Boat Lift',
     'Demolition',
+    'Other'
+];
+
+const FENCING_PROJECT_TYPES = [
+    'Wood Fence 6ft',
+    'Vinyl Fence 6ft',
+    'Chain Link Fence',
+    'Aluminum Fence 4ft',
+    'Privacy Fence',
+    'Gate Installation',
+    'Fence Demolition / Repair',
     'Other'
 ];
 
@@ -204,14 +218,23 @@ interface ProjectPMData {
     }[];
     
     daysInStages?: Record<string, number>;
+    division?: 'marine' | 'fencing';
+    fenceSketch?: FenceSketchData;
+    fenceSketchImage?: string;
 }
 
 const Schedule: React.FC<ScheduleProps> = ({
-    projects, crews, assignments,
+    projects, crews, assignments, activeDivision,
     onUpdateDates, onAddAssignment, onDeleteAssignment, onAddCrew,
     onCreatePMProject, onUpdateProjectPM, onDeleteProject,
     zapierWebhookUrl: propWebhookUrl, onUpdateWebhookUrl
 }) => {
+    const isFencingMode = activeDivision === 'fencing';
+    const isProjectFencing = (p: Project | null): boolean => {
+        if (!p) return isFencingMode;
+        return getProjectDivision(p) === 'fencing';
+    };
+
     // 1. Navigation & Views States
     const [subView, setSubView] = useState<'Dashboard' | 'Projects' | 'Pipeline' | 'Calendar' | 'Customers' | 'Files'>('Dashboard');
     const [searchQuery, setSearchQuery] = useState('');
@@ -237,14 +260,28 @@ const Schedule: React.FC<ScheduleProps> = ({
 
     // 2. Modals & Forms States
     const [newLeadModal, setNewLeadModal] = useState(false);
-    const [projectTypesList, setProjectTypesList] = useState(PROJECT_TYPES);
+    const [projectTypesList, setProjectTypesList] = useState(isFencingMode ? FENCING_PROJECT_TYPES : PROJECT_TYPES);
     const [showCustomTypeInput, setShowCustomTypeInput] = useState(false);
     const [customTypeVal, setCustomTypeVal] = useState('');
     const [newLeadForm, setNewLeadForm] = useState({
         customerName: '', phone: '', email: '', address: '',
-        projectType: 'Dock / Pier', description: '', leadSource: '',
+        projectType: isFencingMode ? FENCING_PROJECT_TYPES[0] : PROJECT_TYPES[0], description: '', leadSource: '',
         assignedEmployee: '', notes: ''
     });
+
+    // Fencing Sketch Pad State (Strictly for Fencing Leads)
+    const [newLeadSketch, setNewLeadSketch] = useState<{ data: FenceSketchData; image: string } | null>(null);
+    const [sketchModalOpen, setSketchModalOpen] = useState(false);
+    const [sketchTargetMode, setSketchTargetMode] = useState<'new_lead' | 'selected_project'>('new_lead');
+
+    useEffect(() => {
+        const nextTypes = isFencingMode ? FENCING_PROJECT_TYPES : PROJECT_TYPES;
+        setProjectTypesList(nextTypes);
+        setNewLeadForm(prev => ({
+            ...prev,
+            projectType: nextTypes.includes(prev.projectType) ? prev.projectType : nextTypes[0]
+        }));
+    }, [isFencingMode]);
 
     const [editLeadModal, setEditLeadModal] = useState(false);
     const [editLeadForm, setEditLeadForm] = useState({
@@ -527,9 +564,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                 leadSource: newLeadForm.leadSource,
                 assignedEmployee: newLeadForm.assignedEmployee,
                 notes: newLeadForm.notes,
+                division: isFencingMode ? 'fencing' : 'marine',
+                ...(isFencingMode && newLeadSketch ? {
+                    fenceSketch: newLeadSketch.data,
+                    fenceSketchImage: newLeadSketch.image,
+                    siteVisit: {
+                        measurements: `Sketch Plan: ${newLeadSketch.data.summary.totalLF} LF | ${newLeadSketch.data.summary.singleGates} Single Gate(s) | ${newLeadSketch.data.summary.doubleGates} Double Gate(s)${newLeadSketch.data.notes ? ` — ${newLeadSketch.data.notes}` : ''}`
+                    }
+                } : {}),
                 checklist: {
                     siteVisit: false,
-                    getMeasurements: false,
+                    getMeasurements: Boolean(isFencingMode && newLeadSketch && newLeadSketch.data.summary.totalLF > 0),
                     createProposal: false,
                     oscarApproval: false,
                     sendProposal: false,
@@ -543,7 +588,10 @@ const Schedule: React.FC<ScheduleProps> = ({
                 activityHistory: []
             };
 
-            const loggedPM = logActivity(initialPMData, `Lead created with ID ${nextId} assigned to ${newLeadForm.assignedEmployee || 'Unassigned'}`);
+            const sketchLogNote = (isFencingMode && newLeadSketch)
+                ? ` with Fencing Sketch (${newLeadSketch.data.summary.totalLF} LF, ${newLeadSketch.data.summary.singleGates + newLeadSketch.data.summary.doubleGates} gate(s))`
+                : '';
+            const loggedPM = logActivity(initialPMData, `Lead created with ID ${nextId} assigned to ${newLeadForm.assignedEmployee || 'Unassigned'}${sketchLogNote}`);
             
             const dbProject = {
                 id: nextId,
@@ -557,6 +605,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                 startDate: new Date().toISOString().split('T')[0],
                 status: 'Draft',
                 pipelineStage: 'NEW LEAD',
+                division: isFencingMode ? 'fencing' : 'marine',
                 pm_data: JSON.stringify(loggedPM)
             };
 
@@ -595,9 +644,10 @@ const Schedule: React.FC<ScheduleProps> = ({
                 setNewLeadModal(false);
                 setShowCustomTypeInput(false);
                 setCustomTypeVal('');
+                setNewLeadSketch(null);
                 setNewLeadForm({
                     customerName: '', phone: '', email: '', address: '',
-                    projectType: 'Dock / Pier', description: '', leadSource: '',
+                    projectType: isFencingMode ? FENCING_PROJECT_TYPES[0] : PROJECT_TYPES[0], description: '', leadSource: '',
                     assignedEmployee: '', notes: ''
                 });
             }
@@ -610,15 +660,49 @@ const Schedule: React.FC<ScheduleProps> = ({
         }
     };
 
+    const handleSaveFenceSketch = async (sketchData: FenceSketchData, previewDataUrl: string) => {
+        if (sketchTargetMode === 'new_lead') {
+            setNewLeadSketch({ data: sketchData, image: previewDataUrl });
+            setSketchModalOpen(false);
+            return;
+        }
+
+        if (!selectedProject) {
+            setSketchModalOpen(false);
+            return;
+        }
+
+        let pm = getPMData(selectedProject);
+        pm.fenceSketch = sketchData;
+        pm.fenceSketchImage = previewDataUrl;
+        if (sketchData.summary.totalLF > 0) {
+            pm.checklist = { ...(pm.checklist || {}), getMeasurements: true };
+        }
+        const totalGates = sketchData.summary.singleGates + sketchData.summary.doubleGates;
+        pm = logActivity(pm, `Saved Fencing Layout Sketch (${sketchData.summary.totalLF} LF, ${totalGates} gate${totalGates === 1 ? '' : 's'})`);
+
+        const newPmDataStr = JSON.stringify(pm);
+        if (onUpdateProjectPM) {
+            await onUpdateProjectPM(
+                selectedProject.id,
+                selectedProject.pipelineStage || 'NEW LEAD',
+                newPmDataStr
+            );
+            setSelectedProject(prev => prev ? { ...prev, pm_data: newPmDataStr } : null);
+        }
+        setSketchModalOpen(false);
+    };
+
     const handleOpenEditLead = () => {
         if (!selectedProject) return;
         const pm = getPMData(selectedProject);
+        const fencingProj = isProjectFencing(selectedProject);
         setEditLeadForm({
             customerName: selectedProject.client || '',
             phone: pm.phone || '',
             email: pm.email || '',
             address: pm.address || selectedProject.name || '',
-            projectType: pm.projectType || 'Dock / Pier',
+            projectType: pm.projectType || (fencingProj ? FENCING_PROJECT_TYPES[0] : 'Dock / Pier'),
             leadSource: pm.leadSource || '',
             assignedEmployee: pm.assignedEmployee || '',
             description: pm.description || '',
@@ -2438,6 +2522,80 @@ const Schedule: React.FC<ScheduleProps> = ({
                                             </div>
                                         </div>
 
+                                        {/* FENCING LAYOUT SKETCH / CROQUIS CARD (Strictly for Fencing Leads) */}
+                                        {isProjectFencing(selectedProject) && (() => {
+                                            const pm = getPMData(selectedProject);
+                                            const sketch = pm.fenceSketch;
+                                            const sketchImg = pm.fenceSketchImage;
+                                            return (
+                                                <div className="bg-emerald-50/60 border border-emerald-200 rounded-2xl p-5 shadow-sm space-y-3">
+                                                    <div className="flex flex-wrap justify-between items-center gap-2 border-b border-emerald-200/70 pb-2.5">
+                                                        <div className="flex items-center gap-2">
+                                                            <PenTool className="w-4 h-4 text-emerald-600" />
+                                                            <h4 className="font-extrabold text-xs text-emerald-950 uppercase tracking-wider">
+                                                                Fencing Layout Sketch / Croquis
+                                                            </h4>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setSketchTargetMode('selected_project');
+                                                                setSketchModalOpen(true);
+                                                            }}
+                                                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all"
+                                                        >
+                                                            <PenTool className="w-3.5 h-3.5" />
+                                                            {sketch ? 'Edit Sketch' : 'Draw Fence Sketch'}
+                                                        </button>
+                                                    </div>
+
+                                                    {sketch ? (
+                                                        <div className="space-y-3">
+                                                            <div className="flex flex-wrap gap-2 text-[11px]">
+                                                                <span className="bg-white border border-emerald-200 text-emerald-800 px-2.5 py-1 rounded-lg font-black">
+                                                                    Total Fence: {sketch.summary?.totalLF || 0} LF
+                                                                </span>
+                                                                <span className="bg-white border border-slate-200 text-slate-700 px-2.5 py-1 rounded-lg font-bold">
+                                                                    Single Gates: {sketch.summary?.singleGates || 0}
+                                                                </span>
+                                                                <span className="bg-white border border-slate-200 text-slate-700 px-2.5 py-1 rounded-lg font-bold">
+                                                                    Double Gates: {sketch.summary?.doubleGates || 0}
+                                                                </span>
+                                                                <span className="bg-white border border-slate-200 text-slate-500 px-2.5 py-1 rounded-lg font-bold">
+                                                                    Segments: {sketch.summary?.fenceSegments || 0}
+                                                                </span>
+                                                            </div>
+                                                            {sketchImg && (
+                                                                <div
+                                                                    onClick={() => {
+                                                                        setSketchTargetMode('selected_project');
+                                                                        setSketchModalOpen(true);
+                                                                    }}
+                                                                    className="bg-white border border-emerald-200 rounded-xl overflow-hidden cursor-pointer hover:ring-2 hover:ring-emerald-400 transition-all"
+                                                                    title="Click to open interactive sketch pad"
+                                                                >
+                                                                    <img
+                                                                        src={sketchImg}
+                                                                        alt="Fencing Layout Sketch"
+                                                                        className="w-full max-h-72 object-contain bg-white"
+                                                                    />
+                                                                </div>
+                                                            )}
+                                                            {sketch.notes && (
+                                                                <p className="text-[11px] text-emerald-900 bg-white/80 p-2.5 rounded-xl border border-emerald-100 font-medium">
+                                                                    <strong>Sketch Notes:</strong> {sketch.notes}
+                                                                </p>
+                                                            )}
+                                                        </div>
+                                                    ) : (
+                                                        <p className="text-xs text-emerald-800/80">
+                                                            No layout sketch drawn yet. Click <strong>Draw Fence Sketch</strong> to sketch fence lines, house/boxes, single/double gates, and measurement values.
+                                                        </p>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
+
                                         {/* Danger Zone (Delete) for Proposal stage */}
                                         {onDeleteProject && selectedProject.pipelineStage === 'PROPOSAL' && (
                                             <div className="bg-rose-50 border border-rose-100 rounded-2xl p-5 shadow-sm space-y-3">
@@ -2582,7 +2740,19 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         </div>
                                     </div>
 
-                                    <div className="flex gap-3 justify-end pt-2">
+                                    <div className="flex flex-wrap gap-3 justify-end pt-2">
+                                        {isProjectFencing(selectedProject) && (
+                                            <button 
+                                                type="button" 
+                                                onClick={() => {
+                                                    setSketchTargetMode('selected_project');
+                                                    setSketchModalOpen(true);
+                                                }}
+                                                className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm"
+                                            >
+                                                <PenTool className="w-4 h-4" /> {getPMData(selectedProject).fenceSketch ? 'Edit Fence Sketch' : 'Draw Fence Sketch'}
+                                            </button>
+                                        )}
                                         <button 
                                             type="button" 
                                             onClick={() => triggerFileMockUpload('Site Visit')}
@@ -3583,9 +3753,12 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         onChange={(e) => setEditLeadForm(prev => ({ ...prev, projectType: e.target.value }))}
                                         className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none font-bold text-slate-700"
                                     >
-                                        {projectTypesList.map(t => (
+                                        {(isProjectFencing(selectedProject) ? FENCING_PROJECT_TYPES : projectTypesList).map(t => (
                                             <option key={t} value={t}>{t}</option>
                                         ))}
+                                        {!(isProjectFencing(selectedProject) ? FENCING_PROJECT_TYPES : projectTypesList).includes(editLeadForm.projectType) && editLeadForm.projectType && (
+                                            <option value={editLeadForm.projectType}>{editLeadForm.projectType}</option>
+                                        )}
                                     </select>
                                 </div>
                                 <div className="space-y-1">
@@ -3633,6 +3806,32 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 />
                             </div>
 
+                            {isProjectFencing(selectedProject) && (
+                                <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-3 flex items-center justify-between gap-3">
+                                    <div className="flex items-center gap-2 text-emerald-900">
+                                        <PenTool className="w-4 h-4 text-emerald-600 shrink-0" />
+                                        <div>
+                                            <span className="font-extrabold text-[11px] uppercase block">Fencing Layout Sketch / Croquis</span>
+                                            <span className="text-[10px] text-emerald-700">
+                                                {selectedProject && getPMData(selectedProject).fenceSketch
+                                                    ? `${getPMData(selectedProject).fenceSketch?.summary?.totalLF || 0} LF • ${(getPMData(selectedProject).fenceSketch?.summary?.singleGates || 0) + (getPMData(selectedProject).fenceSketch?.summary?.doubleGates || 0)} gate(s)`
+                                                    : 'Draw fence runs, house boxes, gates & values'}
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setSketchTargetMode('selected_project');
+                                            setSketchModalOpen(true);
+                                        }}
+                                        className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded-xl font-black text-[11px] uppercase tracking-wider shrink-0 transition-all"
+                                    >
+                                        {selectedProject && getPMData(selectedProject).fenceSketch ? 'Edit Sketch' : 'Open Sketch'}
+                                    </button>
+                                </div>
+                            )}
+
                             <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
                                 <button type="button" onClick={() => setEditLeadModal(false)} className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-4 py-2 rounded-xl font-bold">Cancel</button>
                                 <button type="submit" className="bg-cyan-500 hover:bg-cyan-600 text-slate-950 px-5 py-2 rounded-xl font-black uppercase tracking-wider shadow">Save Changes</button>
@@ -3646,9 +3845,18 @@ const Schedule: React.FC<ScheduleProps> = ({
             {newLeadModal && (
                 <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
                     <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[90vh]">
-                        <div className="bg-[#0a192f] text-white p-5 border-b border-slate-800 flex justify-between items-center">
-                            <h3 className="font-black text-sm uppercase tracking-wide">Add New Project Lead</h3>
-                            <button onClick={() => setNewLeadModal(false)} className="p-1 hover:bg-white/10 rounded-lg text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+                        <div className={`bg-[#0a192f] text-white p-5 border-b ${isFencingMode ? 'border-emerald-500/60' : 'border-slate-800'} flex justify-between items-center`}>
+                            <div className="flex items-center gap-2.5">
+                                <h3 className="font-black text-sm uppercase tracking-wide">
+                                    {isFencingMode ? 'Add New Fencing Lead' : 'Add New Project Lead'}
+                                </h3>
+                                {isFencingMode && (
+                                    <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[9px] font-black uppercase px-2 py-0.5 rounded-full flex items-center gap-1">
+                                        <ShieldCheck className="w-3 h-3" /> Fencing
+                                    </span>
+                                )}
+                            </div>
+                            <button onClick={() => { setNewLeadModal(false); setNewLeadSketch(null); }} className="p-1 hover:bg-white/10 rounded-lg text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
                         </div>
                         
                         <form onSubmit={handleCreateLead} className="p-5 overflow-y-auto space-y-4 text-xs">
@@ -3776,11 +3984,79 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 />
                             </div>
 
+                            {/* FENCING SKETCH / CROQUIS LAUNCHER (Strictly for Fencing Leads) */}
+                            {isFencingMode && (
+                                <div className="bg-emerald-50/80 border-2 border-dashed border-emerald-300 rounded-2xl p-3.5 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                            <div className="bg-emerald-600 text-white p-1.5 rounded-xl">
+                                                <PenTool className="w-4 h-4" />
+                                            </div>
+                                            <div>
+                                                <span className="font-black text-[11px] uppercase tracking-wide text-emerald-950 block">
+                                                    Fence Sketch / Croquis del Plano
+                                                </span>
+                                                <span className="text-[10px] text-emerald-700 font-medium block">
+                                                    Draw fences, house/squares, gates & measurement values
+                                                </span>
+                                            </div>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setSketchTargetMode('new_lead');
+                                                setSketchModalOpen(true);
+                                            }}
+                                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-2 rounded-xl font-black text-[11px] uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all shrink-0"
+                                        >
+                                            <PenTool className="w-3.5 h-3.5" />
+                                            {newLeadSketch ? 'Edit Sketch' : 'Draw Sketch'}
+                                        </button>
+                                    </div>
+
+                                    {newLeadSketch && (
+                                        <div className="bg-white border border-emerald-200 rounded-xl p-2.5 space-y-2">
+                                            <div className="flex items-center justify-between gap-2 text-[10px]">
+                                                <div className="flex flex-wrap gap-1.5">
+                                                    <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-black">
+                                                        {newLeadSketch.data.summary.totalLF} LF
+                                                    </span>
+                                                    <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-bold">
+                                                        {newLeadSketch.data.summary.singleGates} Single Gate(s)
+                                                    </span>
+                                                    <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-bold">
+                                                        {newLeadSketch.data.summary.doubleGates} Double Gate(s)
+                                                    </span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setNewLeadSketch(null)}
+                                                    className="text-rose-500 hover:text-rose-700 font-bold flex items-center gap-0.5"
+                                                >
+                                                    <Trash2 className="w-3 h-3" /> Remove
+                                                </button>
+                                            </div>
+                                            {newLeadSketch.image && (
+                                                <img
+                                                    src={newLeadSketch.image}
+                                                    alt="Fence Sketch Preview"
+                                                    onClick={() => {
+                                                        setSketchTargetMode('new_lead');
+                                                        setSketchModalOpen(true);
+                                                    }}
+                                                    className="w-full max-h-40 object-contain rounded-lg border border-slate-100 cursor-pointer"
+                                                />
+                                            )}
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
                             <div className="flex gap-3 justify-end pt-3">
                                 <button 
                                     type="button" 
                                     disabled={isCreatingLead}
-                                    onClick={() => setNewLeadModal(false)} 
+                                    onClick={() => { setNewLeadModal(false); setNewLeadSketch(null); }} 
                                     className="bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 px-4 py-2 rounded-xl font-bold"
                                 >
                                     Cancel
@@ -3788,7 +4064,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 <button 
                                     type="submit" 
                                     disabled={isCreatingLead}
-                                    className="bg-cyan-500 hover:bg-cyan-600 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 px-5 py-2 rounded-xl font-black uppercase tracking-wider shadow flex items-center gap-2"
+                                    className={`${isFencingMode ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-cyan-500 hover:bg-cyan-600 text-slate-950'} disabled:opacity-50 disabled:cursor-not-allowed px-5 py-2 rounded-xl font-black uppercase tracking-wider shadow flex items-center gap-2`}
                                 >
                                     {isCreatingLead ? (
                                         <>
@@ -3796,7 +4072,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                             <span>Creating Lead...</span>
                                         </>
                                     ) : (
-                                        <span>Create Lead</span>
+                                        <span>{isFencingMode ? 'Create Fencing Lead' : 'Create Lead'}</span>
                                     )}
                                 </button>
                             </div>
@@ -3883,6 +4159,28 @@ const Schedule: React.FC<ScheduleProps> = ({
                     </div>
                 </div>
             )}
+
+            {/* ── FENCING SKETCH PAD MODAL (Strictly for Fencing Leads) ── */}
+            <FenceSketchModal
+                isOpen={sketchModalOpen}
+                onClose={() => setSketchModalOpen(false)}
+                onSave={handleSaveFenceSketch}
+                initialData={
+                    sketchTargetMode === 'new_lead'
+                        ? (newLeadSketch?.data || null)
+                        : (selectedProject ? (getPMData(selectedProject).fenceSketch || null) : null)
+                }
+                clientName={
+                    sketchTargetMode === 'new_lead'
+                        ? newLeadForm.customerName
+                        : (selectedProject?.client || '')
+                }
+                projectAddress={
+                    sketchTargetMode === 'new_lead'
+                        ? newLeadForm.address
+                        : (selectedProject ? (getPMData(selectedProject).address || selectedProject.name) : '')
+                }
+            />
         </div>
     );
 };
