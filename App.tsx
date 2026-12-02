@@ -13,9 +13,14 @@ import Schedule from './components/Schedule.tsx';
 import CompletedProjects from './components/CompletedProjects.tsx';
 import ActiveProjects from './components/ActiveProjects.tsx';
 import PendingProjects from './components/PendingProjects.tsx';
-import { User, Project, Payment, Invoice, View, Expense, ExpenseCategory, Crew, Assignment, Division, getProjectDivision } from './types.ts';
-import { HardDrive, ShieldCheck, Menu, RotateCw, Anchor } from 'lucide-react';
+import { User, Project, Payment, Invoice, View, Expense, ExpenseCategory, Crew, Assignment, Division, getProjectDivision, UserPermissions, UserPermissionsMap, getEffectiveUserPermissions } from './types.ts';
+import { HardDrive, ShieldCheck, Menu, RotateCw, Anchor, RefreshCw } from 'lucide-react';
 import { supabase } from './src/supabaseClient';
+
+const FINANCIAL_VIEWS: View[] = [
+  'Home', 'Invoices', 'Payments Made', 'Active Projects', 'Sign Contracts',
+  'Completed Projects', 'New Contract', 'Project Search'
+];
 
 const App: React.FC = () => {
   const [currentDivision, setCurrentDivision] = useState<Division>(() => {
@@ -27,10 +32,14 @@ const App: React.FC = () => {
     }
   });
 
-  const handleDivisionChange = (div: Division) => {
-    setCurrentDivision(div);
-    localStorage.setItem('cva_active_division', div);
-  };
+  const [userPermissionsMap, setUserPermissionsMap] = useState<UserPermissionsMap>(() => {
+    try {
+      const saved = localStorage.getItem('cva_user_permissions_map');
+      return saved ? JSON.parse(saved) : {};
+    } catch {
+      return {};
+    }
+  });
 
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     try {
@@ -49,14 +58,42 @@ const App: React.FC = () => {
     }
   });
 
+  const currentUserPermissions = getEffectiveUserPermissions(currentUser, userPermissionsMap);
+
+  const canAccessView = (viewId: View, perms: UserPermissions = currentUserPermissions): boolean => {
+    if (!perms.allowedViews.includes(viewId)) return false;
+    if (viewId === 'Quotes' && !perms.canCreateQuotes) return false;
+    if (FINANCIAL_VIEWS.includes(viewId) && !perms.canViewFinancials) return false;
+    return true;
+  };
+
+  const getFirstAllowedView = (perms: UserPermissions): View => {
+    const preferredOrder: View[] = ['Home', 'Schedule', 'Quotes', 'Active Projects', 'Sign Contracts', 'Completed Projects', 'Invoices', 'Payments Made', 'Project Search', 'User Management'];
+    for (const v of preferredOrder) {
+      if (canAccessView(v, perms)) return v;
+    }
+    return 'Schedule';
+  };
+
+  const handleDivisionChange = (div: Division) => {
+    if (div !== 'all' && !currentUserPermissions.allowedDivisions.includes(div)) return;
+    setCurrentDivision(div);
+    localStorage.setItem('cva_active_division', div);
+  };
+
   const [activeView, setActiveView] = useState<View>(() => {
     try {
       const savedUser = localStorage.getItem('cva_logged_user');
+      const savedMap = localStorage.getItem('cva_user_permissions_map');
+      const map: UserPermissionsMap = savedMap ? JSON.parse(savedMap) : {};
       if (savedUser) {
-        const u = JSON.parse(savedUser);
-        if (u.username?.toLowerCase() === 'alex' || u.username?.toLowerCase() === 'kelvin') {
-          return 'Schedule';
+        const u: User = JSON.parse(savedUser);
+        const perms = getEffectiveUserPermissions(u, map);
+        const savedView = localStorage.getItem('cva_active_view') as View | null;
+        if (savedView && perms.allowedViews.includes(savedView) && !(savedView === 'Quotes' && !perms.canCreateQuotes) && !(FINANCIAL_VIEWS.includes(savedView) && !perms.canViewFinancials)) {
+          return savedView;
         }
+        return perms.allowedViews.includes('Home') && perms.canViewFinancials ? 'Home' : (perms.allowedViews[0] || 'Schedule');
       }
       return (localStorage.getItem('cva_active_view') as View) || 'Home';
     } catch {
@@ -67,15 +104,85 @@ const App: React.FC = () => {
   const [loginForm, setLoginForm] = useState({ username: '', password: '' });
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
 
-  const isRestrictedUser = currentUser && (
-    currentUser.username.toLowerCase() === 'alex' || 
-    currentUser.username.toLowerCase() === 'kelvin'
-  );
+  // Enforce activeView & currentDivision whenever permissions update in real-time
+  useEffect(() => {
+    if (!isAuthenticated || !currentUser) return;
+    if (!canAccessView(activeView, currentUserPermissions)) {
+      const fallback = getFirstAllowedView(currentUserPermissions);
+      setActiveView(fallback);
+      localStorage.setItem('cva_active_view', fallback);
+    }
+    if (currentDivision !== 'all' && !currentUserPermissions.allowedDivisions.includes(currentDivision)) {
+      const nextDiv = currentUserPermissions.allowedDivisions[0] || 'marine';
+      setCurrentDivision(nextDiv);
+      localStorage.setItem('cva_active_division', nextDiv);
+    }
+  }, [isAuthenticated, currentUser, userPermissionsMap, activeView, currentDivision]);
 
   // State for synchronization
   const [isSyncing, setIsSyncing] = useState(false);
+  const [isUpdatingLocal, setIsUpdatingLocal] = useState(false);
   const [syncError, setSyncError] = useState(false);
   const [lastSync, setLastSync] = useState<Date | null>(null);
+
+  // Force full local update: refresh cloud data, clear browser caches (preserving login & sketch drafts), and hard reload
+  const handleRefreshLocal = async () => {
+    setIsUpdatingLocal(true);
+    try {
+      await fetchData(false);
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map(k => caches.delete(k)));
+      }
+      // Reload cleanly with cache-buster timestamp so iPad Safari & desktop grab latest build + fresh state
+      const url = new URL(window.location.href);
+      url.searchParams.set('_refresh', String(Date.now()));
+      window.location.replace(url.toString());
+    } catch (err) {
+      console.error('Local update error:', err);
+      window.location.reload();
+    }
+  };
+
+  // Update per-user permissions in Supabase cva_settings + role in cva_users (preserves passwords & accounts)
+  const handleUpdateUserPermissions = async (
+    targetUser: User,
+    newRole: 'Admin' | 'Editor' | 'Viewer',
+    permissions: UserPermissions
+  ) => {
+    setIsSyncing(true);
+    try {
+      const key = (targetUser.username || targetUser.id).toLowerCase().trim();
+      const nextMap: UserPermissionsMap = {
+        ...userPermissionsMap,
+        [key]: permissions
+      };
+      setUserPermissionsMap(nextMap);
+      localStorage.setItem('cva_user_permissions_map', JSON.stringify(nextMap));
+
+      // Persist permissions map to Supabase cva_settings
+      const { error: settingsErr } = await supabase
+        .from('cva_settings')
+        .upsert({ key: 'user_permissions_map', value: JSON.stringify(nextMap) });
+      if (settingsErr) throw settingsErr;
+
+      // Update role on cva_users only if changed
+      if (targetUser.role !== newRole && targetUser.id && targetUser.id !== 'admin') {
+        const { error: roleErr } = await supabase
+          .from('cva_users')
+          .update({ role: newRole })
+          .eq('id', targetUser.id);
+        if (roleErr) throw roleErr;
+      }
+
+      await fetchData(false);
+      alert(`Permisos actualizados para ${targetUser.name} (@${targetUser.username}).`);
+    } catch (err: any) {
+      alert('Error actualizando permisos: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
   // Navigation and Selection states
   const [selectedInvoiceForView, setSelectedInvoiceForView] = useState<Invoice | null>(null);
@@ -144,6 +251,20 @@ const App: React.FC = () => {
       setInvoices(invoicesData || []);
       setUsers(usersData || []);
 
+      // Keep currentUser synced with latest DB role if logged in
+      if (usersData && usersData.length > 0) {
+        setCurrentUser(prev => {
+          if (!prev || prev.username.toLowerCase() === 'admin') return prev;
+          const fresh = usersData.find((u: any) => u.id === prev.id || u.username?.toLowerCase() === prev.username?.toLowerCase());
+          if (fresh && (fresh.role !== prev.role || fresh.name !== prev.name)) {
+            const updated = { ...prev, role: fresh.role, name: fresh.name };
+            localStorage.setItem('cva_logged_user', JSON.stringify(updated));
+            return updated;
+          }
+          return prev;
+        });
+      }
+
       const { data: crewsData } = await supabase.from('cva_crews').select('*');
       setCrews(crewsData || []);
 
@@ -156,6 +277,14 @@ const App: React.FC = () => {
         if (webhookSetting) {
           setZapierWebhookUrl(webhookSetting.value || '');
           localStorage.setItem('zapier_webhook_url', webhookSetting.value || '');
+        }
+        const permsSetting = settingsData.find((s: any) => s.key === 'user_permissions_map');
+        if (permsSetting && permsSetting.value) {
+          try {
+            const parsedMap = JSON.parse(permsSetting.value);
+            setUserPermissionsMap(parsedMap);
+            localStorage.setItem('cva_user_permissions_map', JSON.stringify(parsedMap));
+          } catch {}
         }
       }
 
@@ -193,6 +322,12 @@ const App: React.FC = () => {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_assignments' }, () => {
         fetchData(true);
       })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_users' }, () => {
+        fetchData(true);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_settings' }, () => {
+        fetchData(true);
+      })
       .subscribe();
 
     return () => {
@@ -204,8 +339,6 @@ const App: React.FC = () => {
   // Login Handler
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
-    // Simple local check against fetched users (or hardcode admin for recovery)
-    // Ideally use Supabase Auth, but keep simple migration for now
     const user = users.find(u => u.username.toLowerCase() === loginForm.username.toLowerCase() && u.password === loginForm.password);
 
     if (user || (loginForm.username.toLowerCase() === 'admin' && loginForm.password === '1234')) {
@@ -220,11 +353,16 @@ const App: React.FC = () => {
       setIsAuthenticated(true);
       localStorage.setItem('cva_logged_user', JSON.stringify(loggedUser));
 
-      const targetView: View = (loggedUser.username.toLowerCase() === 'alex' || loggedUser.username.toLowerCase() === 'kelvin')
-        ? 'Schedule'
-        : 'Home';
+      const perms = getEffectiveUserPermissions(loggedUser, userPermissionsMap);
+      const targetView = getFirstAllowedView(perms);
       setActiveView(targetView);
       localStorage.setItem('cva_active_view', targetView);
+
+      if (currentDivision !== 'all' && !perms.allowedDivisions.includes(currentDivision)) {
+        const nextDiv = perms.allowedDivisions[0] || 'marine';
+        setCurrentDivision(nextDiv);
+        localStorage.setItem('cva_active_division', nextDiv);
+      }
     } else {
       alert('Access Denied. Invalid credentials.');
     }
@@ -866,9 +1004,10 @@ const App: React.FC = () => {
     <div className="min-h-screen bg-[#f8fafc]">
       <Sidebar
         currentUser={currentUser}
+        userPermissions={currentUserPermissions}
         activeView={activeView}
         onViewChange={(v) => {
-          if (isRestrictedUser && v !== 'Schedule') return;
+          if (!canAccessView(v, currentUserPermissions)) return;
           setActiveView(v);
           localStorage.setItem('cva_active_view', v);
           setSelectedInvoiceForView(null);
@@ -912,36 +1051,51 @@ const App: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-between md:justify-end">
-            {/* Division Switcher */}
+          <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto justify-between md:justify-end">
+            {/* Division Switcher (filtered by user's allowed divisions) */}
             <div className="flex items-center bg-white p-1 rounded-2xl shadow-sm border border-slate-200">
-              <button
-                type="button"
-                onClick={() => handleDivisionChange('marine')}
-                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  currentDivision === 'marine'
-                    ? 'bg-[#0a192f] text-cyan-400 shadow-md scale-[1.02]'
-                    : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
-                }`}
-              >
-                <Anchor className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Marine Construction</span>
-                <span className="sm:hidden">Marine</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDivisionChange('fencing')}
-                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  currentDivision === 'fencing'
-                    ? 'bg-gradient-to-r from-emerald-600 to-teal-700 text-white shadow-md scale-[1.02]'
-                    : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Coastal VA Fencing</span>
-                <span className="sm:hidden">Fencing</span>
-              </button>
+              {currentUserPermissions.allowedDivisions.includes('marine') && (
+                <button
+                  type="button"
+                  onClick={() => handleDivisionChange('marine')}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    currentDivision === 'marine'
+                      ? 'bg-[#0a192f] text-cyan-400 shadow-md scale-[1.02]'
+                      : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                  }`}
+                >
+                  <Anchor className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Marine Construction</span>
+                  <span className="sm:hidden">Marine</span>
+                </button>
+              )}
+              {currentUserPermissions.allowedDivisions.includes('fencing') && (
+                <button
+                  type="button"
+                  onClick={() => handleDivisionChange('fencing')}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    currentDivision === 'fencing'
+                      ? 'bg-gradient-to-r from-emerald-600 to-teal-700 text-white shadow-md scale-[1.02]'
+                      : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Coastal VA Fencing</span>
+                  <span className="sm:hidden">Fencing</span>
+                </button>
+              )}
             </div>
+
+            <button
+              type="button"
+              onClick={handleRefreshLocal}
+              disabled={isUpdatingLocal}
+              title="Limpiar caché local y cargar la última versión y datos del sistema"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 text-cyan-800 text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer shadow-sm active:scale-95 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-cyan-600 ${isUpdatingLocal ? 'animate-spin' : ''}`} />
+              <span>{isUpdatingLocal ? 'Actualizando...' : 'Actualizar Local'}</span>
+            </button>
 
             <button 
               onClick={() => fetchData(false)}
@@ -985,27 +1139,11 @@ const App: React.FC = () => {
             return filteredProjectIds.has(pay.projectId);
           });
 
-          return isRestrictedUser ? (
-            <Schedule
-              projects={filteredProjects}
-              crews={crews}
-              assignments={assignments}
-              onUpdateDates={handleUpdateProjectDates}
-              onAddCrew={handleAddCrew}
-              onAddAssignment={handleAddAssignment}
-              onDeleteAssignment={handleDeleteAssignment}
-              onClearAllAssignments={handleClearAllAssignments}
-              onCreatePMProject={handleCreatePMProject}
-              onUpdateProjectPM={handleUpdateProjectPM}
-              onDeleteProject={handleDeleteProject}
-              zapierWebhookUrl={zapierWebhookUrl}
-              onUpdateWebhookUrl={handleUpdateWebhookUrl}
-            />
-          ) : (
+          return (
             <>
-              {activeView === 'Home' && <Dashboard projects={filteredProjects} payments={filteredPayments} invoices={filteredInvoices} />}
+              {activeView === 'Home' && canAccessView('Home') && <Dashboard projects={filteredProjects} payments={filteredPayments} invoices={filteredInvoices} />}
 
-              {activeView === 'Invoices' && (
+              {activeView === 'Invoices' && canAccessView('Invoices') && (
                 <InvoiceView
                   projects={filteredProjects}
                   invoices={filteredInvoices}
@@ -1026,7 +1164,7 @@ const App: React.FC = () => {
                 />
               )}
 
-              {activeView === 'Project Search' && (
+              {activeView === 'Project Search' && canAccessView('Project Search') && (
                 <ProjectSearch
                   projects={filteredProjects}
                   invoices={filteredInvoices}
@@ -1045,7 +1183,7 @@ const App: React.FC = () => {
                 />
               )}
 
-              {activeView === 'Completed Projects' && (
+              {activeView === 'Completed Projects' && canAccessView('Completed Projects') && (
                 <CompletedProjects
                   projects={filteredProjects}
                   invoices={filteredInvoices}
@@ -1055,7 +1193,7 @@ const App: React.FC = () => {
                 />
               )}
 
-              {activeView === 'Active Projects' && (
+              {activeView === 'Active Projects' && canAccessView('Active Projects') && (
                 <ActiveProjects
                   projects={filteredProjects}
                   invoices={filteredInvoices}
@@ -1074,7 +1212,7 @@ const App: React.FC = () => {
                 />
               )}
 
-              {(activeView === 'Sign Contracts' || activeView === 'Pending Projects') && (
+              {(activeView === 'Sign Contracts' || activeView === 'Pending Projects') && canAccessView('Sign Contracts') && (
                 <PendingProjects
                   projects={filteredProjects}
                   invoices={filteredInvoices}
@@ -1092,17 +1230,17 @@ const App: React.FC = () => {
                 />
               )}
 
-              {activeView === 'New Contract' && (
+              {activeView === 'New Contract' && canAccessView('New Contract') && (
                 <NewContract
                   currentDivision={currentDivision}
                   onSave={handleSaveNewContract}
-                  onCancel={() => setActiveView('Home')}
+                  onCancel={() => setActiveView(getFirstAllowedView(currentUserPermissions))}
                 />
               )}
 
-              {activeView === 'Payments Made' && <PaymentsMade payments={filteredPayments} projects={filteredProjects} />}
+              {activeView === 'Payments Made' && canAccessView('Payments Made') && <PaymentsMade payments={filteredPayments} projects={filteredProjects} />}
 
-              {activeView === 'Quotes' && (
+              {activeView === 'Quotes' && canAccessView('Quotes') && (
                 <ErrorBoundary viewName="AI Estimator">
                   <QuoteGenerator 
                     activeDivision={currentDivision} 
@@ -1111,34 +1249,51 @@ const App: React.FC = () => {
                 </ErrorBoundary>
               )}
 
-              {activeView === 'User Management' && (
+              {activeView === 'User Management' && canAccessView('User Management') && (
                 <UserManagement
                   users={users}
                   projects={filteredProjects}
                   payments={filteredPayments}
                   invoices={filteredInvoices}
-                  onAddUser={async (u) => {
+                  userPermissionsMap={userPermissionsMap}
+                  onAddUser={async (u, perms) => {
                     const newUser = { ...u, id: Math.random().toString(36).substring(2, 9), createdAt: new Date().toISOString() };
-                    await supabase.from('cva_users').insert([newUser]);
+                    const { error } = await supabase.from('cva_users').insert([newUser]);
+                    if (error) {
+                      alert('Error creating user: ' + error.message);
+                      return;
+                    }
+                    if (perms) {
+                      const key = u.username.toLowerCase().trim();
+                      const nextMap: UserPermissionsMap = { ...userPermissionsMap, [key]: perms };
+                      setUserPermissionsMap(nextMap);
+                      localStorage.setItem('cva_user_permissions_map', JSON.stringify(nextMap));
+                      await supabase.from('cva_settings').upsert({ key: 'user_permissions_map', value: JSON.stringify(nextMap) });
+                    }
                     fetchData();
                   }}
+                  onUpdateUserPermissions={handleUpdateUserPermissions}
                   onDeleteUser={async (id) => {
+                    if (!window.confirm('Are you sure you want to delete this user?')) return;
                     await supabase.from('cva_users').delete().eq('id', id);
                     fetchData();
                   }}
                   onImportData={(data) => {
                     alert("Import not supported in Direct Mode.");
                   }}
+                  onRefreshLocal={handleRefreshLocal}
                 />
               )}
 
-              {activeView === 'Schedule' && (
+              {activeView === 'Schedule' && canAccessView('Schedule') && (
                 <Schedule
                   projects={filteredProjects}
                   allProjects={projects}
                   crews={crews}
                   assignments={assignments}
                   activeDivision={currentDivision}
+                  canViewFinancials={currentUserPermissions.canViewFinancials}
+                  canEditProjects={currentUserPermissions.canEditProjects}
                   onUpdateDates={handleUpdateProjectDates}
                   onAddCrew={handleAddCrew}
                   onAddAssignment={handleAddAssignment}

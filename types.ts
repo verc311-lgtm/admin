@@ -26,6 +26,16 @@ export interface Invoice {
   division?: 'marine' | 'fencing';
 }
 
+export interface UserPermissions {
+  allowedViews: View[];
+  allowedDivisions: ('marine' | 'fencing')[];
+  canViewFinancials: boolean;
+  canCreateQuotes: boolean;
+  canEditProjects: boolean;
+}
+
+export type UserPermissionsMap = Record<string, UserPermissions>;
+
 export interface User {
   id: string;
   username: string;
@@ -33,6 +43,7 @@ export interface User {
   name: string;
   role: 'Admin' | 'Editor' | 'Viewer';
   createdAt: string;
+  permissions?: UserPermissions;
 }
 
 
@@ -101,4 +112,104 @@ export interface Assignment {
 }
 
 export type View = 'Home' | 'Quotes' | 'Invoices' | 'Payments Made' | 'New Contract' | 'Project Search' | 'User Management' | 'Schedule' | 'Completed Projects' | 'Active Projects' | 'Pending Projects' | 'Sign Contracts';
+
+export const ALL_VIEWS: View[] = [
+  'Home',
+  'Quotes',
+  'Invoices',
+  'Payments Made',
+  'Active Projects',
+  'Sign Contracts',
+  'Completed Projects',
+  'Schedule',
+  'New Contract',
+  'Project Search',
+  'User Management'
+];
+
+export const FULL_ADMIN_PERMISSIONS: UserPermissions = {
+  allowedViews: [...ALL_VIEWS],
+  allowedDivisions: ['marine', 'fencing'],
+  canViewFinancials: true,
+  canCreateQuotes: true,
+  canEditProjects: true
+};
+
+export const getDefaultPermissionsForUser = (user: User): UserPermissions => {
+  const uname = (user.username || '').toLowerCase().trim();
+  if (uname === 'admin') {
+    return { ...FULL_ADMIN_PERMISSIONS, allowedViews: [...ALL_VIEWS], allowedDivisions: ['marine', 'fencing'] };
+  }
+  // Keep Alex & Kelvin/Kevin's established Schedule-only default until Admin customizes them
+  if (uname === 'alex' || uname === 'kelvin' || uname === 'kevin') {
+    return {
+      allowedViews: ['Schedule'],
+      allowedDivisions: ['marine', 'fencing'],
+      canViewFinancials: false,
+      canCreateQuotes: false,
+      canEditProjects: true
+    };
+  }
+  if (user.role === 'Admin') {
+    return { ...FULL_ADMIN_PERMISSIONS, allowedViews: [...ALL_VIEWS], allowedDivisions: ['marine', 'fencing'] };
+  }
+  if (user.role === 'Editor') {
+    return {
+      allowedViews: ['Schedule', 'Quotes'],
+      allowedDivisions: ['marine', 'fencing'],
+      canViewFinancials: false,
+      canCreateQuotes: true,
+      canEditProjects: true
+    };
+  }
+  // Viewer (Read Only & Restricted)
+  return {
+    allowedViews: ['Schedule'],
+    allowedDivisions: ['marine', 'fencing'],
+    canViewFinancials: false,
+    canCreateQuotes: false,
+    canEditProjects: false
+  };
+};
+
+export const getEffectiveUserPermissions = (
+  user: User | null | undefined,
+  permissionsMap?: UserPermissionsMap
+): UserPermissions => {
+  if (!user) return FULL_ADMIN_PERMISSIONS;
+  const uname = (user.username || '').toLowerCase().trim();
+  if (uname === 'admin') return FULL_ADMIN_PERMISSIONS;
+
+  const custom =
+    permissionsMap?.[uname] ||
+    permissionsMap?.[user.id] ||
+    user.permissions;
+
+  if (custom) {
+    const allowedViews = Array.isArray(custom.allowedViews) && custom.allowedViews.length > 0
+      ? [...custom.allowedViews]
+      : ['Schedule'] as View[];
+    // Ensure Quotes view stays in sync with canCreateQuotes
+    const syncedViews: View[] = custom.canCreateQuotes
+      ? (allowedViews.includes('Quotes') ? allowedViews : [...allowedViews, 'Quotes'])
+      : allowedViews.filter(v => v !== 'Quotes');
+
+    const finalViews: View[] = syncedViews.length > 0 ? syncedViews : ['Schedule'];
+    const allowedDivisions: ('marine' | 'fencing')[] =
+      Array.isArray(custom.allowedDivisions) && custom.allowedDivisions.length > 0
+        ? custom.allowedDivisions
+        : ['marine', 'fencing'];
+
+    return {
+      allowedViews: finalViews,
+      allowedDivisions,
+      canViewFinancials: Boolean(custom.canViewFinancials),
+      canCreateQuotes: Boolean(custom.canCreateQuotes),
+      canEditProjects: Boolean(custom.canEditProjects)
+    };
+  }
+
+  return getDefaultPermissionsForUser(user);
+};
+
 

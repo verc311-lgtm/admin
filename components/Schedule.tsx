@@ -18,6 +18,8 @@ interface ScheduleProps {
     crews: Crew[];
     assignments: Assignment[];
     activeDivision?: Division;
+    canViewFinancials?: boolean;
+    canEditProjects?: boolean;
     onUpdateDates: (projectId: string, startDate: string, endDate: string | undefined) => void;
     onAddAssignment: (assignment: Omit<Assignment, 'id'>) => void;
     onDeleteAssignment: (id: string) => void;
@@ -228,6 +230,7 @@ const FENCE_SKETCH_DRAFT_KEY = 'cva_fencing_lead_sketch_draft_v1';
 
 const Schedule: React.FC<ScheduleProps> = ({
     projects, allProjects, crews, assignments, activeDivision,
+    canViewFinancials = true, canEditProjects = true,
     onUpdateDates, onAddAssignment, onDeleteAssignment, onAddCrew,
     onCreatePMProject, onUpdateProjectPM, onDeleteProject,
     zapierWebhookUrl: propWebhookUrl, onUpdateWebhookUrl
@@ -2466,16 +2469,28 @@ const Schedule: React.FC<ScheduleProps> = ({
                                     <span className="text-[8px] text-slate-400 uppercase tracking-widest font-black">Project ID</span>
                                     <span className="text-xs font-bold text-slate-200 mt-0.5">{selectedProject.id}</span>
                                 </div>
-                                <div className="w-px bg-slate-800" />
-                                <div className="flex flex-col">
-                                    <span className="text-[8px] text-slate-400 uppercase tracking-widest font-black">Total Price</span>
-                                    <span className="text-xs font-bold text-cyan-400 mt-0.5">${(selectedProject.totalAmount || 0).toLocaleString()}</span>
-                                </div>
-                                <div className="w-px bg-slate-800" />
-                                <div className="flex flex-col">
-                                    <span className="text-[8px] text-slate-400 uppercase tracking-widest font-black">Remaining Balance</span>
-                                    <span className="text-xs font-bold text-rose-400 mt-0.5">${(selectedProject.balance || 0).toLocaleString()}</span>
-                                </div>
+                                {canViewFinancials ? (
+                                    <>
+                                        <div className="w-px bg-slate-800" />
+                                        <div className="flex flex-col">
+                                            <span className="text-[8px] text-slate-400 uppercase tracking-widest font-black">Total Price</span>
+                                            <span className="text-xs font-bold text-cyan-400 mt-0.5">${(selectedProject.totalAmount || 0).toLocaleString()}</span>
+                                        </div>
+                                        <div className="w-px bg-slate-800" />
+                                        <div className="flex flex-col">
+                                            <span className="text-[8px] text-slate-400 uppercase tracking-widest font-black">Remaining Balance</span>
+                                            <span className="text-xs font-bold text-rose-400 mt-0.5">${(selectedProject.balance || 0).toLocaleString()}</span>
+                                        </div>
+                                    </>
+                                ) : (
+                                    <>
+                                        <div className="w-px bg-slate-800" />
+                                        <div className="flex flex-col justify-center">
+                                            <span className="text-[8px] text-slate-400 uppercase tracking-widest font-black">Financials</span>
+                                            <span className="text-[10px] font-bold text-amber-400 mt-0.5 uppercase">Restricted</span>
+                                        </div>
+                                    </>
+                                )}
                             </div>
 
                             <button 
@@ -2488,7 +2503,9 @@ const Schedule: React.FC<ScheduleProps> = ({
 
                         {/* Navigation Tabs */}
                         <div className="flex overflow-x-auto bg-white border-b border-slate-200/60 p-2 gap-1 scrollbar-none">
-                            {(['Overview', 'Site Visit', 'Proposal', 'Contract', 'Files', 'Schedule', 'Daily Logs', 'Change Orders', 'Invoices'] as const).map(tab => (
+                            {(['Overview', 'Site Visit', 'Proposal', 'Contract', 'Files', 'Schedule', 'Daily Logs', 'Change Orders', 'Invoices'] as const)
+                                .filter(tab => canViewFinancials || (tab !== 'Invoices' && tab !== 'Change Orders'))
+                                .map(tab => (
                                 <button
                                     key={tab}
                                     onClick={() => setProjectDetailTab(tab)}
@@ -2512,13 +2529,15 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider flex items-center gap-1.5">
                                                     <FileText className="w-4 h-4 text-cyan-500" /> Initial Lead Form Details
                                                 </h4>
-                                                <button 
-                                                    onClick={handleOpenEditLead}
-                                                    className="p-1.5 bg-slate-50 hover:bg-cyan-50 hover:text-cyan-600 rounded-xl text-slate-400 transition-all border border-slate-100 hover:border-cyan-100"
-                                                    title="Edit Lead Details"
-                                                >
-                                                    <Edit3 className="w-3.5 h-3.5" />
-                                                </button>
+                                                {canEditProjects && (
+                                                    <button 
+                                                        onClick={handleOpenEditLead}
+                                                        className="p-1.5 bg-slate-50 hover:bg-cyan-50 hover:text-cyan-600 rounded-xl text-slate-400 transition-all border border-slate-100 hover:border-cyan-100"
+                                                        title="Edit Lead Details"
+                                                    >
+                                                        <Edit3 className="w-3.5 h-3.5" />
+                                                    </button>
+                                                )}
                                             </div>
                                             
                                             <div className="grid grid-cols-2 gap-4 text-xs">
