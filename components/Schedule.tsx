@@ -14,6 +14,7 @@ import FenceSketchModal, { FenceSketchData } from './FenceSketchModal';
 
 interface ScheduleProps {
     projects: Project[];
+    allProjects?: Project[];
     crews: Crew[];
     assignments: Assignment[];
     activeDivision?: Division;
@@ -22,7 +23,7 @@ interface ScheduleProps {
     onDeleteAssignment: (id: string) => void;
     onClearAllAssignments?: () => Promise<void> | void;
     onAddCrew?: (name: string) => Promise<void> | void;
-    onCreatePMProject?: (projectData: any) => Promise<void>;
+    onCreatePMProject?: (projectData: any) => Promise<any>;
     onUpdateProjectPM?: (projectId: string, stage: string, pmData: string, extraFields?: any) => Promise<void>;
     onDeleteProject?: (projectId: string) => Promise<void>;
     zapierWebhookUrl?: string;
@@ -223,8 +224,10 @@ interface ProjectPMData {
     fenceSketchImage?: string;
 }
 
+const FENCE_SKETCH_DRAFT_KEY = 'cva_fencing_lead_sketch_draft_v1';
+
 const Schedule: React.FC<ScheduleProps> = ({
-    projects, crews, assignments, activeDivision,
+    projects, allProjects, crews, assignments, activeDivision,
     onUpdateDates, onAddAssignment, onDeleteAssignment, onAddCrew,
     onCreatePMProject, onUpdateProjectPM, onDeleteProject,
     zapierWebhookUrl: propWebhookUrl, onUpdateWebhookUrl
@@ -269,10 +272,30 @@ const Schedule: React.FC<ScheduleProps> = ({
         assignedEmployee: '', notes: ''
     });
 
-    // Fencing Sketch Pad State (Strictly for Fencing Leads)
-    const [newLeadSketch, setNewLeadSketch] = useState<{ data: FenceSketchData; image: string } | null>(null);
+    // Fencing Sketch Pad State (Strictly for Fencing Leads, with localStorage auto-draft protection!)
+    const [newLeadSketch, setNewLeadSketch] = useState<{ data: FenceSketchData; image: string } | null>(() => {
+        try {
+            const saved = localStorage.getItem(FENCE_SKETCH_DRAFT_KEY);
+            return saved ? JSON.parse(saved) : null;
+        } catch {
+            return null;
+        }
+    });
     const [sketchModalOpen, setSketchModalOpen] = useState(false);
     const [sketchTargetMode, setSketchTargetMode] = useState<'new_lead' | 'selected_project'>('new_lead');
+
+    const updateNewLeadSketch = (val: { data: FenceSketchData; image: string } | null) => {
+        setNewLeadSketch(val);
+        try {
+            if (val) {
+                localStorage.setItem(FENCE_SKETCH_DRAFT_KEY, JSON.stringify(val));
+            } else {
+                localStorage.removeItem(FENCE_SKETCH_DRAFT_KEY);
+            }
+        } catch {
+            // Ignore storage quota errors if image is huge
+        }
+    };
 
     useEffect(() => {
         const nextTypes = isFencingMode ? FENCING_PROJECT_TYPES : PROJECT_TYPES;
@@ -502,27 +525,30 @@ const Schedule: React.FC<ScheduleProps> = ({
         return Object.values(map);
     }, [filteredProjects]);
 
-    // Lead ID Auto-Generator
+    // Lead ID Auto-Generator (checks ALL projects across divisions & separates Fencing prefix)
     const getNextProjectID = () => {
         const year = new Date().getFullYear();
-        const pattern = new RegExp(`PROJECT-${year}-(\\d{4})`);
+        const prefix = isFencingMode ? `FENCE-${year}-` : `PROJECT-${year}-`;
+        const pattern = new RegExp(`${prefix}(\\d{4})`);
+        const sourceProjects = allProjects && allProjects.length > 0 ? allProjects : projects;
         let maxSeq = 0;
-        projects.forEach(p => {
+        sourceProjects.forEach(p => {
             const match = p.id.match(pattern);
             if (match) {
                 const seq = parseInt(match[1], 10);
                 if (seq > maxSeq) maxSeq = seq;
             }
         });
-        return `PROJECT-${year}-${String(maxSeq + 1).padStart(4, '0')}`;
+        return `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
     };
 
     // Proposal ID Auto-Generator
     const getNextProposalID = () => {
         const year = new Date().getFullYear();
         const pattern = new RegExp(`PROP-${year}-(\\d{4})`);
+        const sourceProjects = allProjects && allProjects.length > 0 ? allProjects : projects;
         let maxSeq = 0;
-        projects.forEach(p => {
+        sourceProjects.forEach(p => {
             const pm = getPMData(p);
             const match = pm.proposal?.number?.match(pattern);
             if (match) {
@@ -569,7 +595,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                     fenceSketch: newLeadSketch.data,
                     fenceSketchImage: newLeadSketch.image,
                     siteVisit: {
-                        measurements: `Sketch Plan: ${newLeadSketch.data.summary.totalLF} LF | ${newLeadSketch.data.summary.singleGates} Single Gate(s) | ${newLeadSketch.data.summary.doubleGates} Double Gate(s)${newLeadSketch.data.notes ? ` — ${newLeadSketch.data.notes}` : ''}`
+                        measurements: `Sketch Plan: Build ${(newLeadSketch.data.summary.newBuildLF ?? 0) + (newLeadSketch.data.summary.demoAndBuildLF ?? 0) || newLeadSketch.data.summary.totalLF} LF | Demo ${newLeadSketch.data.summary.totalDemoLF || 0} LF | ${newLeadSketch.data.summary.singleGates} Single / ${newLeadSketch.data.summary.doubleGates} Double Gate(s)${newLeadSketch.data.notes ? ` — ${newLeadSketch.data.notes}` : ''}`
                     }
                 } : {}),
                 checklist: {
@@ -589,7 +615,7 @@ const Schedule: React.FC<ScheduleProps> = ({
             };
 
             const sketchLogNote = (isFencingMode && newLeadSketch)
-                ? ` with Fencing Sketch (${newLeadSketch.data.summary.totalLF} LF, ${newLeadSketch.data.summary.singleGates + newLeadSketch.data.summary.doubleGates} gate(s))`
+                ? ` with Fencing Sketch (Build ${(newLeadSketch.data.summary.newBuildLF ?? 0) + (newLeadSketch.data.summary.demoAndBuildLF ?? 0) || newLeadSketch.data.summary.totalLF} LF, Demo ${newLeadSketch.data.summary.totalDemoLF || 0} LF, ${newLeadSketch.data.summary.singleGates + newLeadSketch.data.summary.doubleGates} gate(s))`
                 : '';
             const loggedPM = logActivity(initialPMData, `Lead created with ID ${nextId} assigned to ${newLeadForm.assignedEmployee || 'Unassigned'}${sketchLogNote}`);
             
@@ -610,16 +636,16 @@ const Schedule: React.FC<ScheduleProps> = ({
             };
 
             if (onCreatePMProject) {
-                await onCreatePMProject(dbProject);
+                const savedId = (await onCreatePMProject(dbProject)) || nextId;
 
                 // Trigger Webhook to Make/Zapier in the background automatically on lead creation ONLY ONCE
-                if (zapierWebhookUrl && !sentLeadWebhooksRef.current.has(nextId)) {
-                    sentLeadWebhooksRef.current.add(nextId);
+                if (zapierWebhookUrl && !sentLeadWebhooksRef.current.has(savedId)) {
+                    sentLeadWebhooksRef.current.add(savedId);
                     const payload = {
                         action: 'CREATE_LEAD',
                         event: 'lead_created',
                         folderName: newLeadForm.address || newLeadForm.customerName,
-                        projectId: nextId,
+                        projectId: savedId,
                         customerName: newLeadForm.customerName,
                         address: newLeadForm.address || 'No Address',
                         phone: newLeadForm.phone || 'No Phone',
@@ -641,10 +667,11 @@ const Schedule: React.FC<ScheduleProps> = ({
                       .catch(err => console.error('Make Webhook error:', err));
                 }
 
+                // Only clear modal & sketch draft AFTER confirmed save in Supabase!
                 setNewLeadModal(false);
                 setShowCustomTypeInput(false);
                 setCustomTypeVal('');
-                setNewLeadSketch(null);
+                updateNewLeadSketch(null);
                 setNewLeadForm({
                     customerName: '', phone: '', email: '', address: '',
                     projectType: isFencingMode ? FENCING_PROJECT_TYPES[0] : PROJECT_TYPES[0], description: '', leadSource: '',
@@ -652,8 +679,8 @@ const Schedule: React.FC<ScheduleProps> = ({
                 });
             }
         } catch (err: any) {
-            console.error('Error creating lead:', err);
-            alert('Error creating lead: ' + (err?.message || 'Unknown error'));
+            console.error('Error creating lead (form & sketch preserved):', err);
+            // Keep modal open and preserve the user's sketch so nothing is lost!
         } finally {
             setIsCreatingLead(false);
             creatingLeadLockRef.current = false;
@@ -662,7 +689,7 @@ const Schedule: React.FC<ScheduleProps> = ({
 
     const handleSaveFenceSketch = async (sketchData: FenceSketchData, previewDataUrl: string) => {
         if (sketchTargetMode === 'new_lead') {
-            setNewLeadSketch({ data: sketchData, image: previewDataUrl });
+            updateNewLeadSketch({ data: sketchData, image: previewDataUrl });
             setSketchModalOpen(false);
             return;
         }
@@ -679,7 +706,7 @@ const Schedule: React.FC<ScheduleProps> = ({
             pm.checklist = { ...(pm.checklist || {}), getMeasurements: true };
         }
         const totalGates = sketchData.summary.singleGates + sketchData.summary.doubleGates;
-        pm = logActivity(pm, `Saved Fencing Layout Sketch (${sketchData.summary.totalLF} LF, ${totalGates} gate${totalGates === 1 ? '' : 's'})`);
+        pm = logActivity(pm, `Saved Fencing Layout Sketch (Build ${(sketchData.summary.newBuildLF ?? 0) + (sketchData.summary.demoAndBuildLF ?? 0) || sketchData.summary.totalLF} LF, Demo ${sketchData.summary.totalDemoLF || 0} LF, ${totalGates} gate${totalGates === 1 ? '' : 's'})`);
 
         const newPmDataStr = JSON.stringify(pm);
         if (onUpdateProjectPM) {
@@ -3863,7 +3890,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                     </span>
                                 )}
                             </div>
-                            <button onClick={() => { setNewLeadModal(false); setNewLeadSketch(null); }} className="p-1 hover:bg-white/10 rounded-lg text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+                            <button onClick={() => setNewLeadModal(false)} className="p-1 hover:bg-white/10 rounded-lg text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
                         </div>
                         
                         <form onSubmit={handleCreateLead} className="p-5 overflow-y-auto space-y-4 text-xs">
@@ -4044,7 +4071,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 </div>
                                                 <button
                                                     type="button"
-                                                    onClick={() => setNewLeadSketch(null)}
+                                                    onClick={() => updateNewLeadSketch(null)}
                                                     className="text-rose-500 hover:text-rose-700 font-bold flex items-center gap-0.5"
                                                 >
                                                     <Trash2 className="w-3 h-3" /> Remove
@@ -4070,7 +4097,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 <button 
                                     type="button" 
                                     disabled={isCreatingLead}
-                                    onClick={() => { setNewLeadModal(false); setNewLeadSketch(null); }} 
+                                    onClick={() => setNewLeadModal(false)} 
                                     className="bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 px-4 py-2 rounded-xl font-bold"
                                 >
                                     Cancel

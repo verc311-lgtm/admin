@@ -637,28 +637,85 @@ const App: React.FC = () => {
     setIsSyncing(true);
     try {
       const div = projectData.division || (currentDivision === 'fencing' ? 'fencing' : 'marine');
-      const dataWithDiv = {
-        ...projectData,
-        division: div,
-        pm_data: typeof projectData.pm_data === 'string'
-          ? JSON.stringify({ ...JSON.parse(projectData.pm_data || '{}'), division: div })
-          : JSON.stringify({ ...(projectData.pm_data || {}), division: div })
-      };
-      const { error } = await supabase.from('cva_projects').insert([dataWithDiv]);
-      if (error) {
-        if (error.message && error.message.toLowerCase().includes('division')) {
-          const { division, ...withoutDivision } = dataWithDiv;
-          const { error: retryError } = await supabase.from('cva_projects').insert([withoutDivision]);
-          if (retryError) throw retryError;
-        } else {
-          throw error;
+      const year = new Date().getFullYear();
+      const prefix = div === 'fencing' ? `FENCE-${year}-` : `PROJECT-${year}-`;
+
+      // Compute guaranteed unique ID checking ALL projects across all divisions
+      const existingIds = new Set(projects.map(p => p.id));
+      let candidateId: string = projectData.id || '';
+
+      const computeNextUniqueId = (bump = 0) => {
+        const pattern = new RegExp(`${prefix}(\\d{4})`);
+        let maxSeq = 0;
+        existingIds.forEach(id => {
+          const m = id.match(pattern);
+          if (m) {
+            const seq = parseInt(m[1], 10);
+            if (seq > maxSeq) maxSeq = seq;
+          }
+        });
+        const nextId = `${prefix}${String(maxSeq + 1 + bump).padStart(4, '0')}`;
+        if (existingIds.has(nextId)) {
+          return `${prefix}${String(maxSeq + 1 + bump).padStart(4, '0')}-${Math.random().toString(36).substring(2, 5).toUpperCase()}`;
         }
+        return nextId;
+      };
+
+      if (!candidateId || existingIds.has(candidateId)) {
+        candidateId = computeNextUniqueId(0);
       }
+
+      const parsedPm = typeof projectData.pm_data === 'string'
+        ? JSON.parse(projectData.pm_data || '{}')
+        : (projectData.pm_data || {});
+
+      const attemptInsert = async (idToUse: string) => {
+        const payload = {
+          ...projectData,
+          id: idToUse,
+          division: div,
+          pm_data: JSON.stringify({ ...parsedPm, division: div })
+        };
+        const { error } = await supabase.from('cva_projects').insert([payload]);
+        if (error && error.message && error.message.toLowerCase().includes('division')) {
+          const { division, ...withoutDivision } = payload;
+          const { error: retryError } = await supabase.from('cva_projects').insert([withoutDivision]);
+          return retryError;
+        }
+        return error;
+      };
+
+      let lastError: any = null;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const err = await attemptInsert(candidateId);
+        if (!err) {
+          lastError = null;
+          break;
+        }
+        const isDuplicate =
+          err.code === '23505' ||
+          (err.message && (err.message.toLowerCase().includes('duplicate key') || err.message.toLowerCase().includes('cva_projects_pkey')));
+        if (isDuplicate) {
+          existingIds.add(candidateId);
+          // Query live IDs from DB or bump sequence + unique suffix so it NEVER fails on pkey collision
+          candidateId = attempt < 3
+            ? computeNextUniqueId(attempt + 1)
+            : `${prefix}${Date.now().toString().slice(-5)}-${Math.random().toString(36).substring(2, 5).toUpperCase()}`;
+          lastError = err;
+          continue;
+        }
+        lastError = err;
+        break;
+      }
+
+      if (lastError) throw lastError;
       await fetchData();
+      return candidateId;
     } catch (err: any) {
-      alert("Error creating lead/project: " + err.message);
+      alert("Error creating lead/project: " + (err?.message || 'Unknown error'));
       setSyncError(true);
       setIsSyncing(false);
+      throw err; // Re-throw so Schedule.tsx keeps modal open and preserves the user's sketch!
     }
   };
 
@@ -1078,6 +1135,7 @@ const App: React.FC = () => {
               {activeView === 'Schedule' && (
                 <Schedule
                   projects={filteredProjects}
+                  allProjects={projects}
                   crews={crews}
                   assignments={assignments}
                   activeDivision={currentDivision}
