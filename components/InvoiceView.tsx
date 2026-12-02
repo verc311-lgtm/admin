@@ -68,7 +68,7 @@ interface InvoiceViewProps {
   initialInvoice?: Invoice | null;
   initialProject?: Project | null;
   currentDivision?: Division;
-  onGenerateInvoice: (invoice: Omit<Invoice, 'id'>) => void;
+  onGenerateInvoice: (invoice: Omit<Invoice, 'id'>) => Promise<boolean> | boolean | void;
   onAddPayment: (projectId: string, invoiceId: string) => void;
   onDeleteInvoice?: (invoiceId: string) => void;
   onClose?: () => void;
@@ -231,7 +231,7 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
     setShowPreview(true);
   };
 
-  const handleSaveInvoice = () => {
+  const handleSaveInvoice = async (): Promise<string | undefined> => {
     if (!selectedProject || isSaved) return;
 
     const isFencingProject = getProjectDivision(selectedProject) === 'fencing' || currentDivision === 'fencing';
@@ -251,16 +251,20 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
     const nextNum = maxNum + 1;
     const invNum = `${prefix}-${nextNum}`;
 
-    onGenerateInvoice({
+    const result = await onGenerateInvoice({
       projectId: selectedProject.id,
       projectName: selectedProject.name,
       invoiceNumber: invNum,
       amount: invoiceAmount,
       date: new Date().toISOString().split('T')[0],
       status: 'Sent',
-      description: invoiceDescription,
-      division: isFencingProject ? 'fencing' : 'marine'
+      description: invoiceDescription
     });
+
+    if (result === false) {
+      return undefined;
+    }
+
     setIsSaved(true);
     setSavedInvoiceNumber(invNum);
     return invNum;
@@ -268,7 +272,7 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
 
   const handleSaveInvoiceAndDownload = async () => {
     if (!selectedProject || isSaved) return;
-    const invNum = handleSaveInvoice();
+    const invNum = await handleSaveInvoice();
     if (invNum) {
       await downloadPDF(invNum);
     }

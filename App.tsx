@@ -22,6 +22,65 @@ const FINANCIAL_VIEWS: View[] = [
   'Completed Projects', 'New Contract', 'Project Search'
 ];
 
+// Strict DB column whitelists matching the exact live Supabase schema
+const sanitizeProjectForDB = (data: Record<string, any>) => {
+  const allowed = [
+    'id', 'name', 'client', 'totalAmount', 'balance', 'paidAmount',
+    'totalExpenses', 'profit', 'startDate', 'status', 'estimatedEndDate',
+    'pipelineStage', 'pm_data'
+  ];
+  const out: Record<string, any> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) out[key] = data[key];
+  }
+  return out;
+};
+
+const sanitizeInvoiceForDB = (data: Record<string, any>) => {
+  const allowed = ['id', 'projectId', 'projectName', 'invoiceNumber', 'amount', 'date', 'status', 'description'];
+  const out: Record<string, any> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) out[key] = data[key];
+  }
+  return out;
+};
+
+const sanitizePaymentForDB = (data: Record<string, any>) => {
+  const allowed = ['id', 'projectId', 'projectName', 'invoiceId', 'amount', 'date', 'method', 'reference'];
+  const out: Record<string, any> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) out[key] = data[key];
+  }
+  return out;
+};
+
+const sanitizeExpenseForDB = (data: Record<string, any>) => {
+  const allowed = ['id', 'projectId', 'category', 'note', 'amount', 'date'];
+  const out: Record<string, any> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) out[key] = data[key];
+  }
+  return out;
+};
+
+const sanitizeUserForDB = (data: Record<string, any>) => {
+  const allowed = ['id', 'username', 'password', 'name', 'role', 'createdAt'];
+  const out: Record<string, any> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) out[key] = data[key];
+  }
+  return out;
+};
+
+const sanitizeAssignmentForDB = (data: Record<string, any>) => {
+  const allowed = ['id', 'crewId', 'projectId', 'date', 'activity', 'workers', 'status'];
+  const out: Record<string, any> = {};
+  for (const key of allowed) {
+    if (data[key] !== undefined) out[key] = data[key];
+  }
+  return out;
+};
+
 const App: React.FC = () => {
   const [currentDivision, setCurrentDivision] = useState<Division>(() => {
     try {
@@ -246,9 +305,18 @@ const App: React.FC = () => {
         };
       });
 
+      const projectDivMap = new Map<string, 'marine' | 'fencing'>();
+      processedProjects.forEach((p: any) => projectDivMap.set(p.id, p.division));
+
+      const processedInvoices = (invoicesData || []).map((inv: any) => ({
+        ...inv,
+        amount: parseFloat(inv.amount || 0),
+        division: projectDivMap.get(inv.projectId) || (inv.invoiceNumber?.toUpperCase().startsWith('CVF') ? 'fencing' : 'marine')
+      }));
+
       setProjects(processedProjects);
-      setPayments(paymentsData || []);
-      setInvoices(invoicesData || []);
+      setPayments((paymentsData || []).map((pay: any) => ({ ...pay, amount: parseFloat(pay.amount || 0) })));
+      setInvoices(processedInvoices);
       setUsers(usersData || []);
 
       // Keep currentUser synced with latest DB role if logged in
@@ -383,15 +451,15 @@ const App: React.FC = () => {
       const paymentsToInsert: any[] = [];
 
       if (paymentData.amount > 0) {
-        paymentsToInsert.push({
+        paymentsToInsert.push(sanitizePaymentForDB({
           ...paymentData,
           id: Math.random().toString(36).substring(2, 9),
           projectName: project.name
-        });
+        }));
       }
 
       if (discountData && discountData.amount > 0) {
-        paymentsToInsert.push({
+        paymentsToInsert.push(sanitizePaymentForDB({
           projectId: paymentData.projectId,
           invoiceId: paymentData.invoiceId,
           amount: discountData.amount,
@@ -400,7 +468,7 @@ const App: React.FC = () => {
           reference: 'Descuento aplicado al pago',
           id: Math.random().toString(36).substring(2, 9),
           projectName: project.name
-        });
+        }));
       }
 
       if (paymentsToInsert.length > 0) {
@@ -527,12 +595,12 @@ const App: React.FC = () => {
     const project = projects.find(p => p.id === projectId);
     if (!project) return;
 
-    const newExpense = {
+    const newExpense = sanitizeExpenseForDB({
       id: Math.random().toString(36).substring(2, 9),
       projectId: projectId,
       date: new Date().toISOString().split('T')[0],
       ...expenseData
-    };
+    });
 
     try {
       // 1. Insert Expense
@@ -690,19 +758,25 @@ const App: React.FC = () => {
     }
   };
 
-  const handleGenerateInvoice = async (invoiceData: Omit<Invoice, 'id'>) => {
+  const handleGenerateInvoice = async (invoiceData: Omit<Invoice, 'id'>): Promise<boolean> => {
     setIsSyncing(true);
-    const newInvoice = { ...invoiceData, id: Math.random().toString(36).substring(2, 9) };
+    // Strip non-DB columns (like 'division') so Supabase cva_invoices insert never fails on schema cache
+    const newInvoice = sanitizeInvoiceForDB({
+      ...invoiceData,
+      id: Math.random().toString(36).substring(2, 9)
+    });
 
     try {
       const { error } = await supabase.from('cva_invoices').insert([newInvoice]);
       if (error) throw error;
       await fetchData();
+      return true;
     } catch (err: any) {
       console.error("Critical Error creating invoice:", err);
       alert("Error creating invoice: " + (err.message || JSON.stringify(err)));
       setSyncError(true);
       setIsSyncing(false);
+      return false;
     }
   };
 
@@ -736,9 +810,8 @@ const App: React.FC = () => {
   const handleSaveNewContract = async (project: Project) => {
     setIsSyncing(true);
     const div = project.division || (currentDivision === 'fencing' ? 'fencing' : 'marine');
-    const newProject = {
+    const dbProject = sanitizeProjectForDB({
       ...project,
-      division: div,
       id: Math.random().toString(36).substring(2, 9),
       balance: project.totalAmount,
       paidAmount: 0,
@@ -746,22 +819,11 @@ const App: React.FC = () => {
       profit: project.totalAmount,
       pipelineStage: 'NEW LEAD',
       pm_data: JSON.stringify({ division: div })
-    };
-    // remove originalAmount if not in DB schema or ensure schema has it. 
-    // Schema in db_setup.sql doesn't have originalAmount.
-    const { originalAmount, expensesList, ...dbProject } = newProject as any;
+    });
 
     try {
       const { error } = await supabase.from('cva_projects').insert([dbProject]);
-      if (error) {
-        if (error.message && error.message.toLowerCase().includes('division')) {
-          const { division, ...withoutDivision } = dbProject;
-          const { error: retryError } = await supabase.from('cva_projects').insert([withoutDivision]);
-          if (retryError) throw retryError;
-        } else {
-          throw error;
-        }
-      }
+      if (error) throw error;
       await fetchData();
       setActiveView('Project Search');
     } catch (err: any) {
@@ -808,18 +870,13 @@ const App: React.FC = () => {
         : (projectData.pm_data || {});
 
       const attemptInsert = async (idToUse: string) => {
-        const payload = {
+        // Strictly whitelist real DB columns (division is stored cleanly inside pm_data JSON!)
+        const payload = sanitizeProjectForDB({
           ...projectData,
           id: idToUse,
-          division: div,
           pm_data: JSON.stringify({ ...parsedPm, division: div })
-        };
+        });
         const { error } = await supabase.from('cva_projects').insert([payload]);
-        if (error && error.message && error.message.toLowerCase().includes('division')) {
-          const { division, ...withoutDivision } = payload;
-          const { error: retryError } = await supabase.from('cva_projects').insert([withoutDivision]);
-          return retryError;
-        }
         return error;
       };
 
@@ -835,7 +892,6 @@ const App: React.FC = () => {
           (err.message && (err.message.toLowerCase().includes('duplicate key') || err.message.toLowerCase().includes('cva_projects_pkey')));
         if (isDuplicate) {
           existingIds.add(candidateId);
-          // Query live IDs from DB or bump sequence + unique suffix so it NEVER fails on pkey collision
           candidateId = attempt < 3
             ? computeNextUniqueId(attempt + 1)
             : `${prefix}${Date.now().toString().slice(-5)}-${Math.random().toString(36).substring(2, 5).toUpperCase()}`;
@@ -853,18 +909,19 @@ const App: React.FC = () => {
       alert("Error creating lead/project: " + (err?.message || 'Unknown error'));
       setSyncError(true);
       setIsSyncing(false);
-      throw err; // Re-throw so Schedule.tsx keeps modal open and preserves the user's sketch!
+      throw err;
     }
   };
 
   const handleUpdateProjectPM = async (projectId: string, stage: string, pmData: string, extraFields: Partial<Project> = {}) => {
     setIsSyncing(true);
     try {
-      const { error } = await supabase.from('cva_projects').update({
+      const safePayload = sanitizeProjectForDB({
         pipelineStage: stage,
         pm_data: pmData,
         ...extraFields
-      }).eq('id', projectId);
+      });
+      const { error } = await supabase.from('cva_projects').update(safePayload).eq('id', projectId);
 
       if (error) throw error;
       await fetchData();
@@ -925,7 +982,7 @@ const App: React.FC = () => {
   const handleAddAssignment = async (assignment: Omit<Assignment, 'id'>) => {
     setIsSyncing(true);
     try {
-      const newAssign = { ...assignment, id: Math.random().toString(36).substring(2, 9) };
+      const newAssign = sanitizeAssignmentForDB({ ...assignment, id: Math.random().toString(36).substring(2, 9) });
       const { error } = await supabase.from('cva_assignments').insert([newAssign]);
       if (error) throw error;
       await fetchData();
@@ -1257,7 +1314,7 @@ const App: React.FC = () => {
                   invoices={filteredInvoices}
                   userPermissionsMap={userPermissionsMap}
                   onAddUser={async (u, perms) => {
-                    const newUser = { ...u, id: Math.random().toString(36).substring(2, 9), createdAt: new Date().toISOString() };
+                    const newUser = sanitizeUserForDB({ ...u, id: Math.random().toString(36).substring(2, 9), createdAt: new Date().toISOString() });
                     const { error } = await supabase.from('cva_users').insert([newUser]);
                     if (error) {
                       alert('Error creating user: ' + error.message);
