@@ -2553,16 +2553,23 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                         <div className="space-y-3">
                                                             <div className="flex flex-wrap gap-2 text-[11px]">
                                                                 <span className="bg-white border border-emerald-200 text-emerald-800 px-2.5 py-1 rounded-lg font-black">
-                                                                    Total Fence: {sketch.summary?.totalLF || 0} LF
+                                                                    New Build: {(sketch.summary?.newBuildLF ?? 0) + (sketch.summary?.demoAndBuildLF ?? 0) || sketch.summary?.totalLF || 0} LF
                                                                 </span>
+                                                                {(sketch.summary?.totalDemoLF || 0) > 0 && (
+                                                                    <span className="bg-rose-50 border border-rose-200 text-rose-700 px-2.5 py-1 rounded-lg font-black">
+                                                                        Demo: {sketch.summary?.totalDemoLF} LF
+                                                                    </span>
+                                                                )}
+                                                                {(sketch.summary?.demoAndBuildLF || 0) > 0 && (
+                                                                    <span className="bg-purple-50 border border-purple-200 text-purple-700 px-2.5 py-1 rounded-lg font-black">
+                                                                        Demo+Build: {sketch.summary?.demoAndBuildLF} LF
+                                                                    </span>
+                                                                )}
                                                                 <span className="bg-white border border-slate-200 text-slate-700 px-2.5 py-1 rounded-lg font-bold">
                                                                     Single Gates: {sketch.summary?.singleGates || 0}
                                                                 </span>
                                                                 <span className="bg-white border border-slate-200 text-slate-700 px-2.5 py-1 rounded-lg font-bold">
                                                                     Double Gates: {sketch.summary?.doubleGates || 0}
-                                                                </span>
-                                                                <span className="bg-white border border-slate-200 text-slate-500 px-2.5 py-1 rounded-lg font-bold">
-                                                                    Segments: {sketch.summary?.fenceSegments || 0}
                                                                 </span>
                                                             </div>
                                                             {sketchImg && (
@@ -4019,13 +4026,20 @@ const Schedule: React.FC<ScheduleProps> = ({
                                             <div className="flex items-center justify-between gap-2 text-[10px]">
                                                 <div className="flex flex-wrap gap-1.5">
                                                     <span className="bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-black">
-                                                        {newLeadSketch.data.summary.totalLF} LF
+                                                        Build: {(newLeadSketch.data.summary.newBuildLF ?? 0) + (newLeadSketch.data.summary.demoAndBuildLF ?? 0) || newLeadSketch.data.summary.totalLF} LF
                                                     </span>
+                                                    {(newLeadSketch.data.summary.totalDemoLF || 0) > 0 && (
+                                                        <span className="bg-rose-100 text-rose-700 px-2 py-0.5 rounded font-black">
+                                                            Demo: {newLeadSketch.data.summary.totalDemoLF} LF
+                                                        </span>
+                                                    )}
+                                                    {(newLeadSketch.data.summary.demoAndBuildLF || 0) > 0 && (
+                                                        <span className="bg-purple-100 text-purple-700 px-2 py-0.5 rounded font-black">
+                                                            Demo+Build: {newLeadSketch.data.summary.demoAndBuildLF} LF
+                                                        </span>
+                                                    )}
                                                     <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-bold">
-                                                        {newLeadSketch.data.summary.singleGates} Single Gate(s)
-                                                    </span>
-                                                    <span className="bg-slate-100 text-slate-700 px-2 py-0.5 rounded font-bold">
-                                                        {newLeadSketch.data.summary.doubleGates} Double Gate(s)
+                                                        {newLeadSketch.data.summary.singleGates}S / {newLeadSketch.data.summary.doubleGates}D Gates
                                                     </span>
                                                 </div>
                                                 <button
