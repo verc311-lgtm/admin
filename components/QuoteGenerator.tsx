@@ -1,8 +1,19 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Bot, FileText, FileCheck, Loader2, Settings, Plus, Trash2, Check, Layers, MessageSquare, Edit3, X, RotateCcw, DollarSign, Save, Sparkles, Camera, ImagePlus, ShieldCheck, Award, Anchor } from 'lucide-react';
+import { Bot, FileText, FileCheck, Loader2, Settings, Plus, Trash2, Check, Layers, MessageSquare, Edit3, X, RotateCcw, DollarSign, Save, Sparkles, Camera, ImagePlus, ShieldCheck, Award, Anchor, FolderOpen, Search, ArrowRight, CheckCircle2, Clock, Link2 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { PricingItem, DEFAULT_CATALOG, getDefaultCatalog, calculateInteractivePrice } from '../utils/pricingCalculator';
 import { supabase } from '../src/supabaseClient';
+import { Project, getProjectDivision } from '../types';
+import {
+    SavedProposalSummary,
+    SavedProposalFull,
+    SavedProposalStatus,
+    listSavedProposals,
+    loadSavedProposalById,
+    saveProposalRecord,
+    deleteProposalRecord,
+    generateProposalNumber
+} from '../utils/savedProposals';
 
 const DEFAULT_PROJECT_TYPES = ["Pier / Dock", "Floating Dock", "Bulkhead", "Boat Lift", "Rip-Rap / Erosion Control", "Fence", "Other / Custom Project"];
 
@@ -25,17 +36,52 @@ interface QuoteSection {
     customLaborPrice?: number;
 }
 
+export interface LinkedProjectContext {
+    id: string;
+    clientName: string;
+    address: string;
+    projectType?: string;
+    division: 'marine' | 'fencing';
+}
+
 interface QuoteGeneratorProps {
     activeDivision?: 'marine' | 'fencing' | 'all';
     onDivisionChange?: (division: 'marine' | 'fencing') => void;
+    embeddedMode?: boolean;
+    linkedProject?: LinkedProjectContext | null;
+    allProjects?: Project[];
+    initialProposalId?: string | null;
+    onProposalSaved?: (saved: SavedProposalFull) => Promise<void> | void;
+    onConvertToContract?: (saved: SavedProposalFull) => Promise<void> | void;
 }
 
-const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({ activeDivision, onDivisionChange }) => {
+const mapProjectTypeToEstimatorType = (rawType?: string, division?: 'marine' | 'fencing'): string => {
+    if (division === 'fencing') return 'Fence';
+    const lower = (rawType || '').toLowerCase();
+    if (lower.includes('fence')) return 'Fence';
+    if (lower.includes('bulkhead') || lower.includes('seawall') || lower.includes('retaining')) return 'Bulkhead';
+    if (lower.includes('lift')) return 'Boat Lift';
+    if (lower.includes('rip')) return 'Rip-Rap / Erosion Control';
+    if (lower.includes('floating')) return 'Floating Dock';
+    return DEFAULT_PROJECT_TYPES[0];
+};
+
+const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
+    activeDivision,
+    onDivisionChange,
+    embeddedMode = false,
+    linkedProject = null,
+    allProjects = [],
+    initialProposalId = null,
+    onProposalSaved,
+    onConvertToContract
+}) => {
     const [apiKey, setApiKey] = useState(localStorage.getItem('openai_api_key') || '');
     const [showSettings, setShowSettings] = useState(false);
 
-    // Dynamic Division State (Marine vs Fencing - synced with system)
+    // Dynamic Division State (Marine vs Fencing - synced with system or linked project)
     const [selectedDivision, setSelectedDivision] = useState<'marine' | 'fencing'>(() => {
+        if (linkedProject?.division) return linkedProject.division;
         return activeDivision === 'fencing' ? 'fencing' : 'marine';
     });
 
@@ -87,12 +133,18 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({ activeDivision, onDivis
     const [newItemCategory, setNewItemCategory] = useState<'material' | 'labor' | 'fee' | 'decking'>('material');
     const [newItemIsDefault, setNewItemIsDefault] = useState(false);
 
-    const [clientName, setClientName] = useState('');
-    const [clientAddress, setClientAddress] = useState('');
+    const [clientName, setClientName] = useState(linkedProject?.clientName || '');
+    const [clientAddress, setClientAddress] = useState(linkedProject?.address || '');
     const [projectTitle, setProjectTitle] = useState('');
 
     const [sections, setSections] = useState<QuoteSection[]>([]);
-    const [currentType, setCurrentType] = useState(() => activeDivision === 'fencing' ? 'Fence' : DEFAULT_PROJECT_TYPES[0]);
+    const [currentType, setCurrentType] = useState(() =>
+        linkedProject
+            ? mapProjectTypeToEstimatorType(linkedProject.projectType, linkedProject.division)
+            : activeDivision === 'fencing'
+                ? 'Fence'
+                : DEFAULT_PROJECT_TYPES[0]
+    );
     const [currentDimensions, setCurrentDimensions] = useState('');
     const [currentSelectedItems, setCurrentSelectedItems] = useState<string[]>([]);
     const [currentDescription, setCurrentDescription] = useState('');
@@ -116,8 +168,26 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({ activeDivision, onDivis
     const [isProcessingPhotos, setIsProcessingPhotos] = useState(false);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-    // Sync when system activeDivision changes from props
+    // Saved Proposals / Cloud Persistence State
+    const [activeProposalId, setActiveProposalId] = useState<string | null>(initialProposalId || null);
+    const [activeProposalNumber, setActiveProposalNumber] = useState<string>('');
+    const [activeProposalStatus, setActiveProposalStatus] = useState<SavedProposalStatus>('Draft');
+    const [activeProposalCreatedAt, setActiveProposalCreatedAt] = useState<string>('');
+    const [selectedProjectId, setSelectedProjectId] = useState<string>(linkedProject?.id || '');
+    const [savedProposals, setSavedProposals] = useState<SavedProposalSummary[]>([]);
+    const [isLoadingSaved, setIsLoadingSaved] = useState(false);
+    const [isSavingProposal, setIsSavingProposal] = useState(false);
+    const [showSavedDrawer, setShowSavedDrawer] = useState(false);
+    const [savedSearch, setSavedSearch] = useState('');
+    const [savedFilter, setSavedFilter] = useState<'all' | 'project' | 'proposal' | 'contract'>(
+        linkedProject?.id ? 'project' : 'all'
+    );
+    const [saveToast, setSaveToast] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+    const hydratedProjectKeyRef = useRef<string>('');
+
+    // Sync when system activeDivision changes from props (only when not locked to an embedded linkedProject)
     useEffect(() => {
+        if (linkedProject) return;
         if (activeDivision === 'fencing' || activeDivision === 'marine') {
             setSelectedDivision(activeDivision);
             if (activeDivision === 'fencing') {
@@ -126,7 +196,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({ activeDivision, onDivis
                 setCurrentType(DEFAULT_PROJECT_TYPES[0]);
             }
         }
-    }, [activeDivision]);
+    }, [activeDivision, linkedProject]);
 
     // Handle user switching division within AI Estimator
     const handleDivisionChange = (div: 'marine' | 'fencing') => {
@@ -190,6 +260,315 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({ activeDivision, onDivis
             }
             setScopeOfWork(updated);
         }
+    };
+
+    // Pure helper to convert proposal text/title into formal Contract wording synchronously
+    const transformTextToContract = (rawScope: string, rawTitle: string) => {
+        let nextScope = rawScope || '';
+        if (nextScope.trim().length > 0) {
+            nextScope = nextScope
+                .replace(/^PROJECT:\s*(.+?)(?:\s+PROPOSAL)(.*?)$/im, 'PROJECT: $1 CONTRACT & AGREEMENT$2')
+                .replace(/^SCOPE OF WORK:/im, 'CONTRACT AGREEMENT & SCOPE OF WORK:')
+                .replace(/(?:^|\n)\s*(?:OPTION\s+(\d+)|\b(\d+))\s*[-.:]\s*/gim, (_m, p1, p2) => `\nSECTION ${p1 || p2} - `)
+                .replace(/(?:is pleased to present|hereby presents|presents)\s+(?:this\s+)?proposal\s+(?:for)?/gi, 'enters into this agreement and contract for ')
+                .replace(/is pleased to present this proposal/gi, 'enters into this contract agreement')
+                .replace(/this proposal/gi, 'this contract agreement')
+                .replace(/our proposal/gi, 'our contract agreement');
+        }
+        let nextTitle = rawTitle || '';
+        if (nextTitle && nextTitle.toUpperCase().includes('PROPOSAL')) {
+            nextTitle = nextTitle.replace(/PROPOSAL/gi, 'CONTRACT & AGREEMENT');
+        }
+        return { nextScope, nextTitle };
+    };
+
+    const showToast = (type: 'success' | 'info' | 'error', text: string) => {
+        setSaveToast({ type, text });
+        setTimeout(() => {
+            setSaveToast(prev => (prev?.text === text ? null : prev));
+        }, 4500);
+    };
+
+    const applyLoadedProposal = (full: SavedProposalFull) => {
+        setActiveProposalId(full.id);
+        setActiveProposalNumber(full.proposalNumber);
+        setActiveProposalStatus(full.status || (full.docType === 'contract' ? 'Contract' : 'Draft'));
+        setActiveProposalCreatedAt(full.createdAt || '');
+        setSelectedProjectId(full.projectId || linkedProject?.id || '');
+        setClientName(full.clientName || linkedProject?.clientName || '');
+        setClientAddress(full.clientAddress || linkedProject?.address || '');
+        setProjectTitle(full.projectTitle || '');
+        setSelectedDivision(full.division || 'marine');
+        setDocType(full.docType || 'proposal');
+        setSections(Array.isArray(full.sections) ? full.sections : []);
+        setScopeOfWork(full.scopeOfWork || '');
+        setAiEstimatedTotal(Number(full.aiEstimatedTotal || full.totalPrice) || 0);
+        setOtherWorkCost(full.otherWorkCost || '');
+        setOtherWorkDescription(full.otherWorkDescription || '');
+        setShowProjectSummary(full.showProjectSummary !== false);
+        setManualMode(Boolean(full.manualMode));
+        setAttachedPhotos(Array.isArray(full.attachedPhotos) ? full.attachedPhotos : []);
+        setErrorMsg('');
+    };
+
+    // Load saved proposals index on mount and hydrate linked project if applicable
+    useEffect(() => {
+        const key = `${linkedProject?.id || 'standalone'}__${initialProposalId || ''}`;
+        let cancelled = false;
+
+        const hydrate = async () => {
+            setIsLoadingSaved(true);
+            const allList = await listSavedProposals();
+            if (cancelled) return;
+            setSavedProposals(allList);
+            setIsLoadingSaved(false);
+
+            if (hydratedProjectKeyRef.current === key) return;
+            hydratedProjectKeyRef.current = key;
+
+            if (initialProposalId) {
+                const loaded = await loadSavedProposalById(initialProposalId);
+                if (!cancelled && loaded) {
+                    applyLoadedProposal(loaded);
+                    return;
+                }
+            }
+
+            if (linkedProject?.id) {
+                setSelectedProjectId(linkedProject.id);
+                setSavedFilter('project');
+                const projectQuotes = allList.filter(p => p.projectId === linkedProject.id);
+                if (projectQuotes.length > 0) {
+                    const latest = await loadSavedProposalById(projectQuotes[0].id);
+                    if (!cancelled && latest) {
+                        applyLoadedProposal(latest);
+                        return;
+                    }
+                }
+                // Fresh Lead with no saved AI proposal yet -> pre-fill project info cleanly
+                setActiveProposalId(null);
+                setActiveProposalNumber('');
+                setActiveProposalStatus('Draft');
+                setActiveProposalCreatedAt('');
+                setClientName(linkedProject.clientName || '');
+                setClientAddress(linkedProject.address || '');
+                setSelectedDivision(linkedProject.division || 'marine');
+                setCurrentType(mapProjectTypeToEstimatorType(linkedProject.projectType, linkedProject.division));
+                setDocType('proposal');
+                setSections([]);
+                setScopeOfWork('');
+                setAiEstimatedTotal(0);
+                setOtherWorkCost('');
+                setOtherWorkDescription('');
+                setAttachedPhotos([]);
+                setProjectTitle('');
+            }
+        };
+
+        hydrate();
+        return () => { cancelled = true; };
+    }, [linkedProject?.id, initialProposalId]);
+
+    const handleLoadSavedProposal = async (id: string) => {
+        setIsLoadingSaved(true);
+        const full = await loadSavedProposalById(id);
+        setIsLoadingSaved(false);
+        if (!full) {
+            showToast('error', 'Could not load saved proposal details.');
+            return;
+        }
+        applyLoadedProposal(full);
+        setShowSavedDrawer(false);
+        showToast('info', `Loaded ${full.proposalNumber} (${full.clientName || 'Draft'})`);
+    };
+
+    const handleStartNewProposal = () => {
+        setActiveProposalId(null);
+        setActiveProposalNumber('');
+        setActiveProposalStatus('Draft');
+        setActiveProposalCreatedAt('');
+        setDocType('proposal');
+        setSections([]);
+        setScopeOfWork('');
+        setAiEstimatedTotal(0);
+        setOtherWorkCost('');
+        setOtherWorkDescription('');
+        setAttachedPhotos([]);
+        setProjectTitle('');
+        setManualMode(false);
+        setErrorMsg('');
+        if (linkedProject) {
+            setSelectedProjectId(linkedProject.id);
+            setClientName(linkedProject.clientName || '');
+            setClientAddress(linkedProject.address || '');
+            setSelectedDivision(linkedProject.division || 'marine');
+            setCurrentType(mapProjectTypeToEstimatorType(linkedProject.projectType, linkedProject.division));
+        } else {
+            setSelectedProjectId('');
+            setClientName('');
+            setClientAddress('');
+        }
+        setShowSavedDrawer(false);
+        showToast('info', 'Started a new proposal draft. Previous proposals remain safely saved.');
+    };
+
+    const handleSaveCurrentProposal = async (overrides?: {
+        docType?: 'proposal' | 'contract';
+        status?: SavedProposalStatus;
+        scopeOverride?: string;
+        titleOverride?: string;
+        triggerConvertCallback?: boolean;
+    }): Promise<SavedProposalFull | null> => {
+        const calcSectionsTotal = (Array.isArray(sections) ? sections : []).reduce((sum, s) => sum + (Number(s.price) || 0), 0);
+        const calcAdj = parseFloat(otherWorkCost) || 0;
+        const calcGrand = calcSectionsTotal + calcAdj;
+        const effectiveTotal = aiEstimatedTotal > 0 ? aiEstimatedTotal : calcGrand;
+
+        const targetDocType = overrides?.docType || docType;
+        const targetScope = overrides?.scopeOverride !== undefined ? overrides.scopeOverride : scopeOfWork;
+        const targetTitle = overrides?.titleOverride !== undefined ? overrides.titleOverride : projectTitle;
+
+        if (!clientName.trim() && sections.length === 0 && !targetScope.trim()) {
+            setErrorMsg('Please enter a Client Name, add at least one section, or write a scope before saving.');
+            return null;
+        }
+
+        setIsSavingProposal(true);
+        setErrorMsg('');
+
+        const existingIndex = await listSavedProposals();
+        const id = activeProposalId || `prop_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        let propNum = activeProposalNumber || generateProposalNumber(targetDocType, existingIndex);
+        if (targetDocType === 'contract' && propNum.startsWith('PROP-')) {
+            propNum = propNum.replace(/^PROP-/, 'CONT-');
+        }
+
+        const nextStatus: SavedProposalStatus =
+            overrides?.status ||
+            (targetDocType === 'contract' ? 'Contract' : (activeProposalStatus === 'Contract' ? 'Draft' : activeProposalStatus || 'Draft'));
+
+        const now = new Date().toISOString();
+        const fullRecord: SavedProposalFull = {
+            id,
+            proposalNumber: propNum,
+            projectId: linkedProject?.id || selectedProjectId || undefined,
+            clientName: clientName.trim() || linkedProject?.clientName || 'Unnamed Client',
+            clientAddress: clientAddress.trim() || linkedProject?.address || '',
+            projectTitle: targetTitle.trim() || `${selectedDivision === 'fencing' ? 'Fencing' : 'Marine'} ${targetDocType === 'contract' ? 'Contract' : 'Proposal'}`,
+            division: selectedDivision,
+            docType: targetDocType,
+            status: nextStatus,
+            totalPrice: effectiveTotal,
+            sectionsCount: sections.length,
+            createdAt: activeProposalCreatedAt || now,
+            updatedAt: now,
+            sections: Array.isArray(sections) ? sections : [],
+            scopeOfWork: targetScope,
+            aiEstimatedTotal: effectiveTotal,
+            otherWorkCost,
+            otherWorkDescription,
+            showProjectSummary,
+            manualMode,
+            attachedPhotos
+        };
+
+        const res = await saveProposalRecord(fullRecord);
+        setActiveProposalId(res.record.id);
+        setActiveProposalNumber(res.record.proposalNumber);
+        setActiveProposalStatus(res.record.status);
+        setActiveProposalCreatedAt(res.record.createdAt);
+        setSavedProposals(res.index);
+        setIsSavingProposal(false);
+
+        if (overrides?.triggerConvertCallback && onConvertToContract) {
+            await onConvertToContract(res.record);
+        } else if (onProposalSaved) {
+            await onProposalSaved(res.record);
+        }
+
+        if (res.success) {
+            showToast(
+                'success',
+                overrides?.triggerConvertCallback
+                    ? `Converted to Contract ${res.record.proposalNumber} ($${effectiveTotal.toLocaleString()}) & saved!`
+                    : `Saved ${res.record.proposalNumber} ($${effectiveTotal.toLocaleString()}) to Cloud!`
+            );
+        } else {
+            showToast('info', `Saved locally (${res.record.proposalNumber}). Cloud sync warning: ${res.error || 'offline'}`);
+        }
+        return res.record;
+    };
+
+    const handleConvertActiveToContract = async () => {
+        const { nextScope, nextTitle } = transformTextToContract(scopeOfWork, projectTitle);
+        setDocType('contract');
+        setScopeOfWork(nextScope);
+        setProjectTitle(nextTitle);
+        await handleSaveCurrentProposal({
+            docType: 'contract',
+            status: 'Contract',
+            scopeOverride: nextScope,
+            titleOverride: nextTitle,
+            triggerConvertCallback: true
+        });
+    };
+
+    const handleConvertSavedCardToContract = async (summary: SavedProposalSummary) => {
+        setIsLoadingSaved(true);
+        const full = await loadSavedProposalById(summary.id);
+        setIsLoadingSaved(false);
+        if (!full) {
+            showToast('error', 'Could not load proposal to convert.');
+            return;
+        }
+        const { nextScope, nextTitle } = transformTextToContract(full.scopeOfWork, full.projectTitle);
+        const updatedRecord: SavedProposalFull = {
+            ...full,
+            docType: 'contract',
+            status: 'Contract',
+            proposalNumber: full.proposalNumber.replace(/^PROP-/, 'CONT-'),
+            scopeOfWork: nextScope,
+            projectTitle: nextTitle || full.projectTitle
+        };
+        const res = await saveProposalRecord(updatedRecord);
+        setSavedProposals(res.index);
+        applyLoadedProposal(res.record);
+        setShowSavedDrawer(false);
+        if (onConvertToContract) {
+            await onConvertToContract(res.record);
+        }
+        showToast('success', `Converted ${res.record.proposalNumber} to Formal Contract! Ready to Export Contract PDF.`);
+    };
+
+    const handleDeleteSavedProposal = async (id: string, propNum: string) => {
+        if (!window.confirm(`Delete saved proposal ${propNum}? This cannot be undone.`)) return;
+        const res = await deleteProposalRecord(id);
+        setSavedProposals(res.index);
+        if (activeProposalId === id) {
+            setActiveProposalId(null);
+            setActiveProposalNumber('');
+            setActiveProposalStatus('Draft');
+        }
+        showToast('info', `Deleted ${propNum}.`);
+    };
+
+    const handleLinkProjectSelect = (projId: string) => {
+        setSelectedProjectId(projId);
+        if (!projId) return;
+        const proj = allProjects.find(p => p.id === projId);
+        if (!proj) return;
+        let addr = '';
+        let pType = '';
+        try {
+            const pm = proj.pm_data ? JSON.parse(proj.pm_data) : {};
+            addr = pm.address || '';
+            pType = pm.projectType || '';
+        } catch {}
+        const div = getProjectDivision(proj);
+        setClientName(proj.client || '');
+        if (addr) setClientAddress(addr);
+        handleDivisionChange(div);
+        if (pType) setCurrentType(mapProjectTypeToEstimatorType(pType, div));
     };
 
     // Number to English Words Helper for Contract Documents
@@ -2078,35 +2457,168 @@ Return ONLY a valid JSON object matching this schema:
         </div>
     );
 
+    const projectSavedProposals = linkedProject?.id
+        ? savedProposals.filter(p => p.projectId === linkedProject.id)
+        : [];
+
+    const filteredSavedProposals = savedProposals.filter(p => {
+        if (savedFilter === 'project' && linkedProject?.id && p.projectId !== linkedProject.id) return false;
+        if (savedFilter === 'proposal' && p.docType !== 'proposal') return false;
+        if (savedFilter === 'contract' && p.docType !== 'contract') return false;
+        if (savedSearch.trim()) {
+            const q = savedSearch.toLowerCase();
+            const hay = `${p.proposalNumber} ${p.clientName} ${p.clientAddress} ${p.projectTitle} ${p.projectId || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        return true;
+    });
+
     return (
-        <div className="max-w-7xl mx-auto space-y-8 pb-20 animate-in fade-in">
+        <div className={`${embeddedMode ? 'w-full space-y-5 pb-4' : 'max-w-7xl mx-auto space-y-6 pb-20'} animate-in fade-in`}>
             {/* Header */}
-            <div className="flex justify-between items-center bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
-                <div className="flex items-center gap-4">
-                    <div className="bg-[#0a192f] p-3 rounded-xl text-cyan-400"><Bot className="w-6 h-6" /></div>
+            <div className={`flex flex-wrap justify-between items-center gap-3 bg-white ${embeddedMode ? 'p-4' : 'p-6'} rounded-2xl shadow-sm border border-slate-100`}>
+                <div className="flex items-center gap-3">
+                    <div className={`${selectedDivision === 'fencing' ? 'bg-emerald-950 text-emerald-400' : 'bg-[#0a192f] text-cyan-400'} p-2.5 rounded-xl`}>
+                        {selectedDivision === 'fencing' ? <ShieldCheck className="w-5 h-5" /> : <Bot className="w-5 h-5" />}
+                    </div>
                     <div>
-                        <h2 className="text-2xl font-bold text-[#0a192f]">Proposal Generator <span className="text-cyan-600">PRO</span></h2>
-                        <p className="text-xs text-slate-400 font-bold uppercase tracking-wider">Multi-Section AI Estimator</p>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <h2 className={`${embeddedMode ? 'text-base md:text-lg' : 'text-xl md:text-2xl'} font-bold text-[#0a192f]`}>
+                                {embeddedMode ? 'AI Proposal & Contract Estimator' : <>Proposal Generator <span className="text-cyan-600">PRO</span></>}
+                            </h2>
+                            {activeProposalNumber ? (
+                                <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${
+                                    docType === 'contract'
+                                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                        : 'bg-cyan-100 text-cyan-800 border-cyan-300'
+                                }`}>
+                                    {activeProposalNumber} • {activeProposalStatus}
+                                </span>
+                            ) : (
+                                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">
+                                    New Draft
+                                </span>
+                            )}
+                        </div>
+                        <p className="text-[11px] text-slate-400 font-bold uppercase tracking-wider">
+                            {selectedDivision === 'fencing' ? 'Coastal VA Fencing • 100% Fully Insured' : 'Coastal VA Marine • VA Class A Lic #2705188660'}
+                        </p>
                     </div>
                 </div>
-                <div className="flex items-center gap-3">
-                    <div className={`hidden md:flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-bold shadow-sm border transition-all ${
-                        selectedDivision === 'fencing'
-                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200/60'
-                            : 'bg-cyan-50 text-cyan-800 border-cyan-200/60'
-                    }`}>
-                        {selectedDivision === 'fencing' ? (
-                            <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                        ) : (
-                            <Anchor className="w-4 h-4 text-cyan-600" />
-                        )}
-                        <span>{selectedDivision === 'fencing' ? 'Coastal VA Fencing • 100% Fully Insured' : 'VA Class A Lic #2705188660 • 100% Fully Insured'}</span>
-                    </div>
-                    <button onClick={() => setShowSettings(!showSettings)} className="p-2 hover:bg-slate-100 rounded-lg transition-colors">
+
+                {/* Top Action Controls: Saved Proposals, New, Save, Convert to Contract */}
+                <div className="flex flex-wrap items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={() => setShowSavedDrawer(true)}
+                        className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border border-slate-200 transition-all active:scale-95"
+                        title="Open Saved Proposals & Contracts History"
+                    >
+                        <FolderOpen className="w-4 h-4 text-amber-500" />
+                        <span>Saved ({embeddedMode && linkedProject ? projectSavedProposals.length : savedProposals.length})</span>
+                    </button>
+
+                    <button
+                        type="button"
+                        onClick={handleStartNewProposal}
+                        className="bg-white hover:bg-slate-50 text-slate-600 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1 border border-slate-200 transition-all active:scale-95"
+                        title="Start a new proposal draft"
+                    >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">New</span>
+                    </button>
+
+                    <button
+                        type="button"
+                        onClick={() => handleSaveCurrentProposal()}
+                        disabled={isSavingProposal}
+                        className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-95"
+                    >
+                        {isSavingProposal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                        <span>{activeProposalId ? 'Update Saved' : 'Save Proposal'}</span>
+                    </button>
+
+                    {docType === 'proposal' && (
+                        <button
+                            type="button"
+                            onClick={handleConvertActiveToContract}
+                            disabled={isSavingProposal || (sections.length === 0 && !scopeOfWork.trim() && !aiEstimatedTotal && !grandTotal)}
+                            className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-95"
+                            title="Client accepted? Convert this saved proposal into a formal Contract"
+                        >
+                            <FileCheck className="w-3.5 h-3.5" />
+                            <span>Convert to Contract</span>
+                        </button>
+                    )}
+
+                    <button type="button" onClick={() => setShowSettings(!showSettings)} className="p-2 hover:bg-slate-100 rounded-lg transition-colors" title="Settings & Pricing Catalog">
                         <Settings className="w-5 h-5 text-slate-400" />
                     </button>
                 </div>
             </div>
+
+            {/* Toast Notification Banner */}
+            {saveToast && (
+                <div className={`px-4 py-3 rounded-2xl text-xs font-bold flex items-center justify-between gap-3 border shadow-sm animate-in fade-in ${
+                    saveToast.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                        : saveToast.type === 'error'
+                            ? 'bg-rose-50 border-rose-200 text-rose-800'
+                            : 'bg-cyan-50 border-cyan-200 text-cyan-800'
+                }`}>
+                    <div className="flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        <span>{saveToast.text}</span>
+                    </div>
+                    <button type="button" onClick={() => setSaveToast(null)} className="opacity-60 hover:opacity-100">
+                        <X className="w-4 h-4" />
+                    </button>
+                </div>
+            )}
+
+            {/* Project Saved Proposals Quick-Switch Strip (when embedded inside a Lead/Project) */}
+            {embeddedMode && linkedProject && projectSavedProposals.length > 0 && (
+                <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-3 flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mr-1">
+                        <Clock className="w-3.5 h-3.5 text-cyan-600" /> Saved for {linkedProject.clientName}:
+                    </span>
+                    {projectSavedProposals.map(p => {
+                        const isActive = p.id === activeProposalId;
+                        return (
+                            <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => handleLoadSavedProposal(p.id)}
+                                className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-2 border transition-all active:scale-95 ${
+                                    isActive
+                                        ? 'bg-[#0a192f] text-white border-[#0a192f] shadow-sm'
+                                        : 'bg-white text-slate-700 border-slate-200 hover:border-cyan-400'
+                                }`}
+                            >
+                                <span className={`w-2 h-2 rounded-full ${p.docType === 'contract' ? 'bg-emerald-400' : 'bg-cyan-400'}`} />
+                                <span>{p.proposalNumber}</span>
+                                <span className={isActive ? 'text-emerald-300' : 'text-emerald-700'}>
+                                    ${(p.totalPrice || 0).toLocaleString()}
+                                </span>
+                                <span className={`text-[9px] uppercase px-1.5 py-0.5 rounded ${
+                                    p.docType === 'contract'
+                                        ? (isActive ? 'bg-emerald-500/30 text-emerald-200' : 'bg-emerald-100 text-emerald-700')
+                                        : (isActive ? 'bg-white/15 text-slate-200' : 'bg-slate-100 text-slate-500')
+                                }`}>
+                                    {p.docType === 'contract' ? 'Contract' : p.status}
+                                </span>
+                            </button>
+                        );
+                    })}
+                    <button
+                        type="button"
+                        onClick={handleStartNewProposal}
+                        className="px-2.5 py-1.5 rounded-xl text-[11px] font-black text-cyan-700 bg-cyan-50 hover:bg-cyan-100 border border-cyan-200 flex items-center gap-1"
+                    >
+                        <Plus className="w-3 h-3" /> New Option
+                    </button>
+                </div>
+            )}
 
             {showSettings && (
                 <div className="bg-slate-800 p-6 rounded-2xl text-white animate-in slide-in-from-top duration-200 space-y-4">
@@ -2142,6 +2654,27 @@ Return ONLY a valid JSON object matching this schema:
                 <div className="lg:col-span-7 space-y-6">
                     {/* Client Info & Project Title */}
                     <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 space-y-4">
+                        {/* Optional Link to Lead / Project in Standalone AI Estimator */}
+                        {!embeddedMode && allProjects.length > 0 && (
+                            <div className="bg-slate-50 border border-slate-200/80 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center gap-2">
+                                <label className="text-[10px] font-black uppercase text-slate-500 flex items-center gap-1.5 whitespace-nowrap">
+                                    <Link2 className="w-3.5 h-3.5 text-cyan-600" /> Link to Lead / Project:
+                                </label>
+                                <select
+                                    value={selectedProjectId}
+                                    onChange={e => handleLinkProjectSelect(e.target.value)}
+                                    className="flex-1 bg-white border border-slate-200 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-700 outline-none focus:border-cyan-400"
+                                >
+                                    <option value="">— Standalone Quote (Not linked to a project) —</option>
+                                    {allProjects.map(p => (
+                                        <option key={p.id} value={p.id}>
+                                            {p.id} • {p.client} ({p.pipelineStage || p.status})
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div>
                                 <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Client Name</label>
@@ -2558,7 +3091,37 @@ Return ONLY a valid JSON object matching this schema:
 
                                 {renderPhotoSection()}
 
-                                <div className="space-y-2 pt-1">
+                                <div className="space-y-2.5 pt-1">
+                                    {/* Save Proposal + Convert to Contract Action Row */}
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => handleSaveCurrentProposal()}
+                                            disabled={isSavingProposal}
+                                            className="py-3 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-[0.99]"
+                                        >
+                                            {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                            <span>{activeProposalId ? 'Update Saved Quote' : 'Save Proposal'}</span>
+                                        </button>
+
+                                        {docType === 'proposal' ? (
+                                            <button
+                                                type="button"
+                                                onClick={handleConvertActiveToContract}
+                                                disabled={isSavingProposal}
+                                                className="py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-[0.99]"
+                                            >
+                                                <FileCheck className="w-4 h-4" />
+                                                <span>Accepted → Convert to Contract</span>
+                                            </button>
+                                        ) : (
+                                            <div className="py-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5">
+                                                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                                                <span>Contract Active</span>
+                                            </div>
+                                        )}
+                                    </div>
+
                                     <button 
                                         onClick={() => generatePDF(docType, selectedDivision)} 
                                         className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 active:scale-[0.99] text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg shadow-red-500/25 transition-all"
@@ -2639,7 +3202,36 @@ Return ONLY a valid JSON object matching this schema:
 
                                 {renderPhotoSection()}
 
-                                <div className="space-y-2 pt-1">
+                                <div className="space-y-2.5 pt-1">
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => handleSaveCurrentProposal()}
+                                            disabled={isSavingProposal}
+                                            className="py-3 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-[0.99]"
+                                        >
+                                            {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                            <span>{activeProposalId ? 'Update Saved Quote' : 'Save Proposal'}</span>
+                                        </button>
+
+                                        {docType === 'proposal' ? (
+                                            <button
+                                                type="button"
+                                                onClick={handleConvertActiveToContract}
+                                                disabled={isSavingProposal}
+                                                className="py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-[0.99]"
+                                            >
+                                                <FileCheck className="w-4 h-4" />
+                                                <span>Accepted → Convert to Contract</span>
+                                            </button>
+                                        ) : (
+                                            <div className="py-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5">
+                                                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                                                <span>Contract Active</span>
+                                            </div>
+                                        )}
+                                    </div>
+
                                     <button 
                                         onClick={() => generatePDF(docType, selectedDivision)} 
                                         disabled={scopeOfWork.trim().length < 10} 
@@ -3078,6 +3670,202 @@ Return ONLY a valid JSON object matching this schema:
                                 </button>
                             </div>
                         </form>
+                    </div>
+                </div>
+            )}
+
+            {/* ── MODAL: SAVED PROPOSALS & CONTRACTS HISTORY (NEVER LOSE A QUOTE!) ── */}
+            {showSavedDrawer && (
+                <div
+                    className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-[90] flex items-center justify-center p-3 md:p-6"
+                    onClick={() => setShowSavedDrawer(false)}
+                >
+                    <div
+                        className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+                        onClick={e => e.stopPropagation()}
+                    >
+                        <div className="bg-[#0a192f] text-white px-6 py-4 flex items-center justify-between border-b-2 border-cyan-500">
+                            <div>
+                                <div className="flex items-center gap-2.5">
+                                    <FolderOpen className="w-5 h-5 text-amber-400" />
+                                    <h3 className="font-black text-base uppercase tracking-wider">Saved Proposals & Contracts</h3>
+                                    <span className="bg-cyan-500/20 text-cyan-300 text-[10px] font-black px-2 py-0.5 rounded-full border border-cyan-400/30">
+                                        {savedProposals.length} Total
+                                    </span>
+                                </div>
+                                <p className="text-xs text-slate-400 mt-0.5">
+                                    Load any saved proposal to edit, re-export PDF, or convert directly into a formal Contract.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowSavedDrawer(false)}
+                                className="p-2 rounded-xl hover:bg-white/10 text-slate-400 hover:text-white"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        {/* Search & Filters */}
+                        <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                            <div className="relative flex-1 min-w-[220px]">
+                                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                                <input
+                                    type="text"
+                                    value={savedSearch}
+                                    onChange={e => setSavedSearch(e.target.value)}
+                                    placeholder="Search by client name, address, proposal #, or title..."
+                                    className="w-full bg-white border border-slate-200 rounded-xl pl-10 pr-4 py-2 text-xs font-bold text-slate-700 outline-none focus:border-cyan-400"
+                                />
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                                {linkedProject?.id && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setSavedFilter('project')}
+                                        className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all ${
+                                            savedFilter === 'project' ? 'bg-[#0a192f] text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                                        }`}
+                                    >
+                                        This Project ({projectSavedProposals.length})
+                                    </button>
+                                )}
+                                {(['all', 'proposal', 'contract'] as const).map(f => (
+                                    <button
+                                        key={f}
+                                        type="button"
+                                        onClick={() => setSavedFilter(f)}
+                                        className={`px-3 py-1.5 rounded-xl text-[11px] font-black capitalize transition-all ${
+                                            savedFilter === f ? 'bg-cyan-600 text-white' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                                        }`}
+                                    >
+                                        {f === 'all' ? `All (${savedProposals.length})` : f === 'proposal' ? 'Proposals' : 'Contracts'}
+                                    </button>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Saved List */}
+                        <div className="p-4 overflow-y-auto flex-1 space-y-3 bg-slate-50/40">
+                            {isLoadingSaved ? (
+                                <div className="py-12 flex flex-col items-center justify-center text-slate-400 gap-2">
+                                    <Loader2 className="w-6 h-6 animate-spin text-cyan-500" />
+                                    <span className="text-xs font-bold">Loading saved proposals from cloud...</span>
+                                </div>
+                            ) : filteredSavedProposals.length === 0 ? (
+                                <div className="py-14 text-center space-y-2">
+                                    <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
+                                    <p className="text-sm font-bold text-slate-500">No saved proposals found</p>
+                                    <p className="text-xs text-slate-400">
+                                        Build your estimate and click <strong>Save Proposal</strong> to store it safely in the cloud.
+                                    </p>
+                                </div>
+                            ) : (
+                                filteredSavedProposals.map(item => {
+                                    const isCurrent = item.id === activeProposalId;
+                                    return (
+                                        <div
+                                            key={item.id}
+                                            className={`bg-white rounded-2xl p-4 border transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm ${
+                                                isCurrent ? 'border-cyan-400 ring-2 ring-cyan-100' : 'border-slate-200 hover:border-slate-300'
+                                            }`}
+                                        >
+                                            <div className="space-y-1 min-w-0">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="font-mono font-black text-xs text-[#0a192f] bg-slate-100 px-2 py-0.5 rounded-lg">
+                                                        {item.proposalNumber}
+                                                    </span>
+                                                    <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                                                        item.docType === 'contract'
+                                                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                                            : 'bg-cyan-50 text-cyan-700 border border-cyan-200'
+                                                    }`}>
+                                                        {item.docType === 'contract' ? 'Contract' : `Proposal • ${item.status}`}
+                                                    </span>
+                                                    <span className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
+                                                        item.division === 'fencing'
+                                                            ? 'bg-teal-50 text-teal-700 border border-teal-200'
+                                                            : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                                    }`}>
+                                                        {item.division === 'fencing' ? 'Fencing' : 'Marine'}
+                                                    </span>
+                                                    {item.projectId && (
+                                                        <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full">
+                                                            Lead: {item.projectId}
+                                                        </span>
+                                                    )}
+                                                    {isCurrent && (
+                                                        <span className="text-[10px] font-black uppercase text-cyan-700 bg-cyan-50 px-2 py-0.5 rounded-full">
+                                                            Currently Open
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <h4 className="font-extrabold text-sm text-slate-900 truncate">
+                                                    {item.clientName || 'Unnamed Client'} — <span className="font-semibold text-slate-600">{item.projectTitle}</span>
+                                                </h4>
+                                                <p className="text-[11px] text-slate-400 font-medium truncate">
+                                                    {item.clientAddress || 'No address'} • {item.sectionsCount} section(s) • Saved {new Date(item.updatedAt || item.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                                                </p>
+                                            </div>
+
+                                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                <div className="text-right mr-2">
+                                                    <span className="block text-[9px] font-black uppercase text-slate-400">Total</span>
+                                                    <span className="font-black text-base text-[#0a192f] tabular-nums">
+                                                        ${(item.totalPrice || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                                                    </span>
+                                                </div>
+
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleLoadSavedProposal(item.id)}
+                                                    className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-black flex items-center gap-1.5 transition-all active:scale-95"
+                                                >
+                                                    <Edit3 className="w-3.5 h-3.5 text-cyan-400" /> Load / Edit
+                                                </button>
+
+                                                {item.docType === 'proposal' && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleConvertSavedCardToContract(item)}
+                                                        className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center gap-1.5 transition-all active:scale-95"
+                                                        title="Convert this proposal to a formal Contract"
+                                                    >
+                                                        <ArrowRight className="w-3.5 h-3.5" /> Contract
+                                                    </button>
+                                                )}
+
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleDeleteSavedProposal(item.id, item.proposalNumber)}
+                                                    className="p-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 transition-all active:scale-95"
+                                                    title="Delete Saved Proposal"
+                                                >
+                                                    <Trash2 className="w-4 h-4" />
+                                                </button>
+                                            </div>
+                                        </div>
+                                    );
+                                })
+                            )}
+                        </div>
+
+                        <div className="px-6 py-3.5 bg-white border-t border-slate-200 flex items-center justify-between">
+                            <button
+                                type="button"
+                                onClick={handleStartNewProposal}
+                                className="px-4 py-2 rounded-xl bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border border-cyan-200 text-xs font-black flex items-center gap-1.5"
+                            >
+                                <Plus className="w-4 h-4" /> Create New Proposal
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setShowSavedDrawer(false)}
+                                className="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold"
+                            >
+                                Close
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}

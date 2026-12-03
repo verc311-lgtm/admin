@@ -11,6 +11,8 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import FenceSketchModal, { FenceSketchData } from './FenceSketchModal';
+import QuoteGenerator, { LinkedProjectContext } from './QuoteGenerator';
+import { SavedProposalFull } from '../utils/savedProposals';
 
 interface ScheduleProps {
     projects: Project[];
@@ -147,6 +149,9 @@ interface ProjectPMData {
         signature?: string;
         depositRequired?: number;
         depositReceived?: boolean;
+        aiProposalId?: string;
+        docType?: 'proposal' | 'contract';
+        division?: 'marine' | 'fencing';
     };
 
     contract?: {
@@ -155,6 +160,7 @@ interface ProjectPMData {
         amount?: number;
         signed?: boolean;
         notes?: string;
+        aiProposalId?: string;
     };
     
     checklist?: {
@@ -249,6 +255,25 @@ const Schedule: React.FC<ScheduleProps> = ({
     const searchContainerRef = useRef<HTMLDivElement>(null);
     const [selectedProject, setSelectedProject] = useState<Project | null>(null);
     const [projectDetailTab, setProjectDetailTab] = useState<'Overview' | 'Site Visit' | 'Proposal' | 'Contract' | 'Files' | 'Schedule' | 'Daily Logs' | 'Change Orders' | 'Invoices'>('Overview');
+    const [proposalEditorMode, setProposalEditorMode] = useState<'ai' | 'classic'>('ai');
+    const [activeAIProposalId, setActiveAIProposalId] = useState<string | null>(null);
+
+    const linkedProjectForEstimator = useMemo<LinkedProjectContext | null>(() => {
+        if (!selectedProject) return null;
+        let pm: ProjectPMData = {};
+        try {
+            pm = selectedProject.pm_data
+                ? (typeof selectedProject.pm_data === 'string' ? JSON.parse(selectedProject.pm_data) : selectedProject.pm_data)
+                : {};
+        } catch {}
+        return {
+            id: selectedProject.id,
+            clientName: selectedProject.client || '',
+            address: pm.address || selectedProject.name || '',
+            projectType: pm.projectType || '',
+            division: getProjectDivision(selectedProject)
+        };
+    }, [selectedProject?.id, selectedProject?.client, selectedProject?.name, selectedProject?.pm_data]);
 
     // Click outside listener for global search dropdown
     useEffect(() => {
@@ -999,6 +1024,8 @@ const Schedule: React.FC<ScheduleProps> = ({
     const handleSelectProject = (project: Project) => {
         setSelectedProject(project);
         setProjectDetailTab('Overview');
+        setProposalEditorMode('ai');
+        setActiveAIProposalId(null);
         const pm = getPMData(project);
 
         // Populate forms with project data
@@ -1101,6 +1128,112 @@ const Schedule: React.FC<ScheduleProps> = ({
 
         await savePMData(selectedProject.id, targetStage, pm);
         alert(`Proposal ${propNum} saved successfully!`);
+    };
+
+    // Sync AI Estimator Saved Proposal directly to the open Project/Lead
+    const handleAIProposalSaved = async (saved: SavedProposalFull) => {
+        if (!selectedProject) return;
+        let pm = getPMData(selectedProject);
+        pm.proposal = {
+            ...pm.proposal,
+            number: saved.proposalNumber,
+            title: saved.projectTitle,
+            scope: saved.scopeOfWork,
+            price: saved.totalPrice,
+            version: (pm.proposal?.version || 0) + 1,
+            status: saved.docType === 'contract' ? 'Accepted' : (pm.proposal?.status || 'Sent'),
+            aiProposalId: saved.id,
+            docType: saved.docType,
+            division: saved.division
+        };
+        pm.checklist = {
+            ...pm.checklist,
+            createProposal: true
+        };
+        pm = logActivity(
+            pm,
+            `Saved AI ${saved.docType === 'contract' ? 'Contract' : 'Proposal'} ${saved.proposalNumber} ($${(saved.totalPrice || 0).toLocaleString()})`
+        );
+
+        const currentStage = selectedProject.pipelineStage || 'NEW LEAD';
+        const targetStage = (currentStage === 'NEW LEAD' || currentStage === 'AWAITING PROPOSAL' || currentStage === 'SITE VISIT')
+            ? 'PROPOSAL'
+            : currentStage;
+
+        const extraFields: Partial<Project> = {};
+        if (saved.totalPrice > 0) {
+            extraFields.totalAmount = saved.totalPrice;
+            extraFields.balance = Math.max(0, saved.totalPrice - (selectedProject.paidAmount || 0));
+        }
+
+        setProposalForm(prev => ({
+            ...prev,
+            title: saved.projectTitle || prev.title,
+            scope: saved.scopeOfWork || prev.scope,
+            price: saved.totalPrice || prev.price
+        }));
+        setApprovalForm(prev => ({
+            ...prev,
+            approvedAmount: saved.totalPrice || prev.approvedAmount
+        }));
+
+        await savePMData(selectedProject.id, targetStage, pm, extraFields);
+    };
+
+    // Convert Accepted AI Proposal into a Formal Contract on this Project/Lead
+    const handleAIConvertToContract = async (saved: SavedProposalFull) => {
+        if (!selectedProject) return;
+        const today = new Date().toISOString().split('T')[0];
+        let pm = getPMData(selectedProject);
+
+        pm.proposal = {
+            ...pm.proposal,
+            number: saved.proposalNumber,
+            title: saved.projectTitle,
+            scope: saved.scopeOfWork,
+            price: saved.totalPrice,
+            status: 'Accepted',
+            approvedDate: today,
+            approvedAmount: saved.totalPrice,
+            aiProposalId: saved.id,
+            docType: 'contract',
+            division: saved.division
+        };
+        pm.contract = {
+            ...pm.contract,
+            number: saved.proposalNumber,
+            date: today,
+            amount: saved.totalPrice,
+            signed: pm.contract?.signed || false,
+            notes: saved.projectTitle,
+            aiProposalId: saved.id
+        };
+        pm.checklist = {
+            ...pm.checklist,
+            createProposal: true
+        };
+        pm = logActivity(
+            pm,
+            `Client Accepted! Converted Proposal into Formal Contract ${saved.proposalNumber} ($${(saved.totalPrice || 0).toLocaleString()})`
+        );
+
+        const currentStage = selectedProject.pipelineStage || 'NEW LEAD';
+        const earlyStages = ['NEW LEAD', 'AWAITING PROPOSAL', 'SITE VISIT', 'PROPOSAL', 'OSCAR APPROVED', 'PROPOSAL SENT'];
+        const targetStage = earlyStages.includes(currentStage) ? 'APPROVED' : currentStage;
+
+        const extraFields: Partial<Project> = {};
+        if (saved.totalPrice > 0) {
+            extraFields.totalAmount = saved.totalPrice;
+            extraFields.balance = Math.max(0, saved.totalPrice - (selectedProject.paidAmount || 0));
+        }
+
+        setApprovalForm(prev => ({
+            ...prev,
+            approvedDate: today,
+            approvedAmount: saved.totalPrice || prev.approvedAmount
+        }));
+
+        await savePMData(selectedProject.id, targetStage, pm, extraFields);
     };
 
     // Export Proposal PDF & Save in virtual Google Drive
@@ -2465,8 +2598,8 @@ const Schedule: React.FC<ScheduleProps> = ({
 
             {/* ── PROJECT DETAIL MODAL (THE CENTRAL VIEWPORT) ── */}
             {selectedProject && (
-                <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 md:p-6 overflow-y-auto">
-                    <div className="bg-slate-50 w-full max-w-5xl rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[90vh]">
+                <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-2 md:p-5 overflow-y-auto">
+                    <div className={`bg-slate-50 w-full ${projectDetailTab === 'Proposal' ? 'max-w-6xl' : 'max-w-5xl'} rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[92vh] transition-all`}>
                         {/* Top Summary Bar */}
                         <div className="bg-[#0a192f] text-white p-5 md:p-6 border-b border-slate-800 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                             <div className="space-y-1">
@@ -2836,10 +2969,62 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 </form>
                             )}
 
-                            {/* PROPOSAL TAB */}
+                            {/* PROPOSAL TAB (AI ESTIMATOR INTEGRATED + SAVED PROPOSALS + CONVERT TO CONTRACT) */}
                             {projectDetailTab === 'Proposal' && (
-                                <div className="space-y-6">
-                                    {/* Proposal Builder Form */}
+                                <div className="space-y-5">
+                                    {/* Mode Switcher Bar: AI Estimator (Default) vs Classic Quick Form */}
+                                    <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200/80 rounded-2xl px-4 py-2.5 shadow-sm">
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-[11px] font-black uppercase tracking-wider text-[#0a192f]">Proposal Builder Mode:</span>
+                                            <div className="flex bg-slate-100 p-1 rounded-xl gap-1">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setProposalEditorMode('ai')}
+                                                    className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wide transition-all ${
+                                                        proposalEditorMode === 'ai'
+                                                            ? 'bg-[#0a192f] text-cyan-400 shadow'
+                                                            : 'text-slate-500 hover:text-slate-800'
+                                                    }`}
+                                                >
+                                                    AI Estimator (Saved)
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setProposalEditorMode('classic')}
+                                                    className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wide transition-all ${
+                                                        proposalEditorMode === 'classic'
+                                                            ? 'bg-[#0a192f] text-white shadow'
+                                                            : 'text-slate-500 hover:text-slate-800'
+                                                    }`}
+                                                >
+                                                    Quick Manual Form
+                                                </button>
+                                            </div>
+                                        </div>
+                                        {getPMData(selectedProject).contract?.aiProposalId && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setProjectDetailTab('Contract')}
+                                                className="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-black flex items-center gap-1.5"
+                                            >
+                                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                                Go to Contract Sign-Off Tab
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    {proposalEditorMode === 'ai' ? (
+                                        <QuoteGenerator
+                                            key={selectedProject.id}
+                                            embeddedMode={true}
+                                            activeDivision={getProjectDivision(selectedProject)}
+                                            linkedProject={linkedProjectForEstimator}
+                                            initialProposalId={activeAIProposalId || getPMData(selectedProject).proposal?.aiProposalId || null}
+                                            onProposalSaved={handleAIProposalSaved}
+                                            onConvertToContract={handleAIConvertToContract}
+                                        />
+                                    ) : (
+                                    /* Classic Quick Proposal Builder Form */
                                     <form onSubmit={handleSaveProposal} className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4">
                                         <div className="flex justify-between items-center border-b border-slate-100 pb-2">
                                             <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider">Proposal Builder & Scope Templates</h4>
@@ -2949,6 +3134,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                             )}
                                         </div>
                                     </form>
+                                    )}
 
                                     {/* Proposal Status/Sent Form */}
                                     {getPMData(selectedProject).proposal?.number && (
@@ -3005,6 +3191,52 @@ const Schedule: React.FC<ScheduleProps> = ({
                             {/* CONTRACT TAB */}
                             {projectDetailTab === 'Contract' && (
                                 <div className="space-y-6">
+                                    {/* Linked AI Proposal / Formal Contract Quick Card */}
+                                    {(() => {
+                                        const pm = getPMData(selectedProject);
+                                        const linkedId = pm.contract?.aiProposalId || pm.proposal?.aiProposalId;
+                                        if (!linkedId && !pm.proposal?.number) return null;
+                                        const isConverted = pm.proposal?.docType === 'contract' || Boolean(pm.contract?.aiProposalId);
+                                        return (
+                                            <div className={`rounded-2xl p-4 border flex flex-wrap items-center justify-between gap-3 shadow-sm ${
+                                                isConverted
+                                                    ? 'bg-emerald-50/90 border-emerald-200'
+                                                    : 'bg-cyan-50/80 border-cyan-200'
+                                            }`}>
+                                                <div className="space-y-0.5">
+                                                    <div className="flex items-center gap-2">
+                                                        <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                                                            isConverted ? 'bg-emerald-600 text-white' : 'bg-cyan-600 text-white'
+                                                        }`}>
+                                                            {isConverted ? 'AI Formal Contract Ready' : 'Saved AI Proposal Linked'}
+                                                        </span>
+                                                        <span className="font-mono font-black text-xs text-slate-800">
+                                                            {pm.contract?.number || pm.proposal?.number}
+                                                        </span>
+                                                    </div>
+                                                    <p className="text-xs font-bold text-slate-700">
+                                                        {pm.proposal?.title || selectedProject.name} • Amount:{' '}
+                                                        <span className="text-emerald-800 font-black">
+                                                            ${(pm.contract?.amount || pm.proposal?.price || selectedProject.totalAmount || 0).toLocaleString()}
+                                                        </span>
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        if (linkedId) setActiveAIProposalId(linkedId);
+                                                        setProposalEditorMode('ai');
+                                                        setProjectDetailTab('Proposal');
+                                                    }}
+                                                    className="bg-[#0a192f] hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
+                                                >
+                                                    <FileText className="w-4 h-4 text-emerald-400" />
+                                                    {isConverted ? 'Open / Export Contract PDF' : 'Open Proposal & Convert to Contract'}
+                                                </button>
+                                            </div>
+                                        );
+                                    })()}
+
                                     <form onSubmit={handleApproveProject} className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4">
                                         <div className="flex justify-between items-center border-b border-slate-100 pb-2">
                                             <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider flex items-center gap-1.5">

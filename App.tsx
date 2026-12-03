@@ -1302,6 +1302,71 @@ const App: React.FC = () => {
                   <QuoteGenerator 
                     activeDivision={currentDivision} 
                     onDivisionChange={handleDivisionChange}
+                    allProjects={projects}
+                    onProposalSaved={async (saved) => {
+                      if (!saved.projectId) return;
+                      const proj = projects.find(p => p.id === saved.projectId);
+                      if (!proj) return;
+                      let pm: any = {};
+                      try { pm = proj.pm_data ? JSON.parse(proj.pm_data) : {}; } catch {}
+                      pm.proposal = {
+                        ...pm.proposal,
+                        number: saved.proposalNumber,
+                        title: saved.projectTitle,
+                        scope: saved.scopeOfWork,
+                        price: saved.totalPrice,
+                        version: (pm.proposal?.version || 0) + 1,
+                        status: saved.docType === 'contract' ? 'Accepted' : (pm.proposal?.status || 'Sent'),
+                        aiProposalId: saved.id,
+                        docType: saved.docType,
+                        division: saved.division
+                      };
+                      pm.checklist = { ...pm.checklist, createProposal: true };
+                      const currStage = proj.pipelineStage || 'NEW LEAD';
+                      const nextStage = (currStage === 'NEW LEAD' || currStage === 'AWAITING PROPOSAL' || currStage === 'SITE VISIT') ? 'PROPOSAL' : currStage;
+                      const extra: Partial<Project> = saved.totalPrice > 0
+                        ? { totalAmount: saved.totalPrice, balance: Math.max(0, saved.totalPrice - (proj.paidAmount || 0)) }
+                        : {};
+                      await handleUpdateProjectPM(proj.id, nextStage, JSON.stringify(pm), extra);
+                    }}
+                    onConvertToContract={async (saved) => {
+                      if (!saved.projectId) return;
+                      const proj = projects.find(p => p.id === saved.projectId);
+                      if (!proj) return;
+                      const today = new Date().toISOString().split('T')[0];
+                      let pm: any = {};
+                      try { pm = proj.pm_data ? JSON.parse(proj.pm_data) : {}; } catch {}
+                      pm.proposal = {
+                        ...pm.proposal,
+                        number: saved.proposalNumber,
+                        title: saved.projectTitle,
+                        scope: saved.scopeOfWork,
+                        price: saved.totalPrice,
+                        status: 'Accepted',
+                        approvedDate: today,
+                        approvedAmount: saved.totalPrice,
+                        aiProposalId: saved.id,
+                        docType: 'contract',
+                        division: saved.division
+                      };
+                      pm.contract = {
+                        ...pm.contract,
+                        number: saved.proposalNumber,
+                        date: today,
+                        amount: saved.totalPrice,
+                        signed: pm.contract?.signed || false,
+                        notes: saved.projectTitle,
+                        aiProposalId: saved.id
+                      };
+                      pm.checklist = { ...pm.checklist, createProposal: true };
+                      const currStage = proj.pipelineStage || 'NEW LEAD';
+                      const earlyStages = ['NEW LEAD', 'AWAITING PROPOSAL', 'SITE VISIT', 'PROPOSAL', 'OSCAR APPROVED', 'PROPOSAL SENT'];
+                      const nextStage = earlyStages.includes(currStage) ? 'APPROVED' : currStage;
+                      const extra: Partial<Project> = saved.totalPrice > 0
+                        ? { totalAmount: saved.totalPrice, balance: Math.max(0, saved.totalPrice - (proj.paidAmount || 0)) }
+                        : {};
+                      await handleUpdateProjectPM(proj.id, nextStage, JSON.stringify(pm), extra);
+                    }}
                   />
                 </ErrorBoundary>
               )}
