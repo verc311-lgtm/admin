@@ -1,13 +1,23 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
     X, MousePointer2, Minus, Square, DoorOpen, Columns2, Type, Pencil,
     Trash2, Undo2, Redo2, Grid, Download, FileText, Save, RotateCw,
     FlipHorizontal, Eraser, Compass, ShieldCheck, Check, Plus,
     ZoomIn, ZoomOut, Maximize2, Magnet, Scissors, Hammer, RefreshCw,
     PenLine, SlidersHorizontal, Hand, Link2, Copy, ImagePlus, Eye, EyeOff,
-    Trees, Sparkles, Lock, Unlock
+    Trees, Sparkles, Lock, DollarSign, Package, Ruler
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import {
+    FenceHeight,
+    FenceRates,
+    DEFAULT_FENCE_RATES,
+    loadLiveFenceRates,
+    saveLiveFenceRates,
+    calculateFenceTakeoff
+} from '../utils/fencePricing';
 
 export type FenceStyle = 'wood' | 'vinyl' | 'chainlink' | 'aluminum' | 'demo';
 export type FenceWorkMode = 'new' | 'demo' | 'demo_and_build';
@@ -21,6 +31,7 @@ export interface FenceLineElement {
     y2: number;
     style: FenceStyle;
     workMode?: FenceWorkMode;
+    heightFt?: FenceHeight;
     lengthFt: string;
     label?: string;
 }
@@ -265,9 +276,18 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     const [activeTool, setActiveTool] = useState<ToolType>('fence');
     const [activeWorkMode, setActiveWorkMode] = useState<FenceWorkMode>('new');
     const [activeMaterial, setActiveMaterial] = useState<Exclude<FenceStyle, 'demo'>>('wood');
+    const [activeHeight, setActiveHeight] = useState<FenceHeight>('6ft');
     const [activeBoxPreset, setActiveBoxPreset] = useState<BoxPreset>('house');
     const [activeStampType, setActiveStampType] = useState<StampType>('tree');
     const [activeTextColor, setActiveTextColor] = useState<string>('#0f172a');
+
+    // Connected Live Pricing (Synced with AI Estimator catalog in Supabase)
+    const [fenceRates, setFenceRates] = useState<FenceRates>(DEFAULT_FENCE_RATES);
+    const [draftRates, setDraftRates] = useState<FenceRates>(DEFAULT_FENCE_RATES);
+    const [showPricingModal, setShowPricingModal] = useState(false);
+    const [showTakeoffModal, setShowTakeoffModal] = useState(false);
+    const [isSavingRates, setIsSavingRates] = useState(false);
+    const [ratesSaveMsg, setRatesSaveMsg] = useState<string | null>(null);
 
     // Precision & Apple Pencil Controls
     const [snapToGrid, setSnapToGrid] = useState(true);
@@ -353,9 +373,18 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             setLastChainPoint(null);
             setPresentationMode(false);
             setShowBgControls(false);
+            setShowPricingModal(false);
+            setShowTakeoffModal(false);
+            setRatesSaveMsg(null);
             setIsSaving(false);
             activeTouchPointersRef.current.clear();
             pinchStartRef.current = null;
+
+            // Load latest live prices from Supabase (connected to AI Estimator catalog)
+            loadLiveFenceRates().then(liveRates => {
+                setFenceRates(liveRates);
+                setDraftRates(liveRates);
+            });
         } else if (!isOpen && wasOpenRef.current) {
             wasOpenRef.current = false;
         }
@@ -401,6 +430,24 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     );
 
     const summary = useMemo(() => computeSketchSummary(elements), [elements]);
+    const takeoff = useMemo(() => calculateFenceTakeoff(elements, fenceRates), [elements, fenceRates]);
+
+    const handleSavePricing = async () => {
+        setIsSavingRates(true);
+        setRatesSaveMsg(null);
+        const res = await saveLiveFenceRates(draftRates);
+        setFenceRates({ ...draftRates });
+        setIsSavingRates(false);
+        if (res.success) {
+            setRatesSaveMsg('Prices saved & synced with AI Estimator!');
+            setTimeout(() => {
+                setShowPricingModal(false);
+                setRatesSaveMsg(null);
+            }, 900);
+        } else {
+            setRatesSaveMsg(`Saved locally (Cloud sync note: ${res.error || 'offline'})`);
+        }
+    };
 
     // Keyboard shortcuts
     useEffect(() => {
@@ -687,6 +734,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 y2: endPt.y,
                 style: activeWorkMode === 'demo' ? 'demo' : activeMaterial,
                 workMode: activeWorkMode,
+                heightFt: activeHeight,
                 lengthFt: distPx > 12 ? String(Math.max(1, Math.round(distPx / 4))) : '',
                 label: ''
             };
@@ -1137,16 +1185,23 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         a.click();
     };
 
-    // Architectural Blueprint PDF with Title Block & Material Takeoff
+    // 2-Page Architectural Blueprint PDF: Page 1 Site Layout + Page 2 Broken-Down Material Takeoff & Total Estimate
     const handleDownloadPdf = async () => {
         const pngUrl = await exportCanvasToPng();
         if (!pngUrl) return;
+
+        const report = calculateFenceTakeoff(elements, fenceRates);
+        const fmtMoney = (val: number) =>
+            `$${val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        const dateStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
 
         const doc = new jsPDF({ orientation: 'landscape', format: 'letter', unit: 'mm' });
         const pageW = doc.internal.pageSize.getWidth();
         const pageH = doc.internal.pageSize.getHeight();
 
-        // Modern Architectural Header Band
+        // ─────────────────────────────────────────────────────────────────────
+        // PAGE 1: ARCHITECTURAL SITE LAYOUT BLUEPRINT
+        // ─────────────────────────────────────────────────────────────────────
         doc.setFillColor(10, 25, 47);
         doc.rect(0, 0, pageW, 22, 'F');
         doc.setFillColor(16, 185, 129);
@@ -1165,11 +1220,15 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8.5);
         doc.setTextColor(226, 232, 240);
-        doc.text(new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }), pageW - 12, 11, { align: 'right' });
+        doc.text(`${dateStr}   |   PAGE 1 OF 2`, pageW - 12, 11, { align: 'right' });
+
+        doc.setFontSize(8);
+        doc.setTextColor(52, 211, 153);
+        doc.text(`ESTIMATED TOTAL: ${fmtMoney(report.grandTotal)}`, pageW - 12, 17, { align: 'right' });
 
         // Blueprint Sheet Area
-        const imgY = 26;
-        const maxH = pageH - 54;
+        const imgY = 25.5;
+        const maxH = pageH - 55;
         const maxW = pageW - 24;
         const ratio = CANVAS_W / CANVAS_H;
         let finalW = maxW;
@@ -1185,65 +1244,280 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         doc.rect(imgX - 0.5, imgY - 0.5, finalW + 1, finalH + 1);
         doc.addImage(pngUrl, 'PNG', imgX, imgY, finalW, finalH);
 
-        // Modern Architectural Title Block at Bottom
-        const tbY = pageH - 25;
-        const tbH = 19;
+        // Architectural Title Block at Bottom of Page 1
+        const tbY = pageH - 27;
+        const tbH = 21;
         doc.setFillColor(248, 250, 252);
         doc.setDrawColor(203, 213, 225);
         doc.roundedRect(12, tbY, pageW - 24, tbH, 2, 2, 'FD');
 
-        // Divider lines inside Title Block
         const col1X = 12;
-        const col2X = 105;
-        const col3X = 198;
+        const col2X = 96;
+        const col3X = 196;
         doc.line(col2X, tbY, col2X, tbY + tbH);
         doc.line(col3X, tbY, col3X, tbY + tbH);
 
-        // Column 1: Project Info
+        // Col 1: Client & Fence Height
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7);
+        doc.setFontSize(6.8);
         doc.setTextColor(100, 116, 139);
-        doc.text('CLIENT & PROJECT SITE', col1X + 4, tbY + 4.5);
+        doc.text('CLIENT & PROJECT SITE', col1X + 4, tbY + 4.3);
         doc.setFontSize(8.5);
         doc.setTextColor(15, 23, 42);
-        doc.text(`${clientName || 'Valued Client'}`, col1X + 4, tbY + 9.5);
+        doc.text(`${clientName || 'Valued Client'}`, col1X + 4, tbY + 9);
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.5);
+        doc.setFontSize(7.4);
         doc.setTextColor(71, 85, 105);
-        doc.text(`${projectAddress || 'Site Location'}`, col1X + 4, tbY + 14.2);
-
-        // Column 2: Measurements & Material Takeoff
-        const totalBuildLF = Math.round((summary.newBuildLF + summary.demoAndBuildLF) * 10) / 10;
-        const estPosts = totalBuildLF > 0 ? Math.ceil(totalBuildLF / 8) + 1 : 0;
+        doc.text(`${projectAddress || 'Site Location'}`, col1X + 4, tbY + 13.5);
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7);
+        doc.setFontSize(7.4);
+        doc.setTextColor(15, 118, 110);
+        doc.text(`Fence Height: ${report.heightsSummary}`, col1X + 4, tbY + 18);
+
+        // Col 2: Quick Takeoff & Price Summary
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.8);
         doc.setTextColor(100, 116, 139);
-        doc.text('MEASUREMENT & TAKEOFF SUMMARY', col2X + 4, tbY + 4.5);
-        doc.setFontSize(8);
+        doc.text('TAKEOFF & INVESTMENT SUMMARY (SEE PAGE 2 FOR FULL LIST)', col2X + 4, tbY + 4.3);
+        doc.setFontSize(7.8);
         doc.setTextColor(5, 150, 105);
-        doc.text(`New Build: ${totalBuildLF} LF   |   Est. Posts (@8'): ~${estPosts}`, col2X + 4, tbY + 9.5);
+        doc.text(
+            `Build: ${report.totalBuildLF} LF  |  Panels: ${report.totalPanels}  |  Posts: ${report.totalPosts}  |  Concrete: ${report.concreteBags} bags`,
+            col2X + 4,
+            tbY + 9
+        );
         doc.setTextColor(185, 28, 28);
-        doc.text(`Demo: ${summary.totalDemoLF} LF${summary.demoAndBuildLF > 0 ? ` (${summary.demoAndBuildLF} LF Replace)` : ''}   |   Gates: ${summary.singleGates} Sgl, ${summary.doubleGates} Dbl`, col2X + 4, tbY + 14.2);
+        doc.text(
+            `Demo: ${report.totalDemoLF} LF  |  Gates: ${report.singleGates} Single, ${report.doubleGates} Double${report.totalWoodPickets > 0 ? `  |  Pickets: ${report.totalWoodPickets}` : ''}`,
+            col2X + 4,
+            tbY + 13.5
+        );
+        doc.setFontSize(8.8);
+        doc.setTextColor(10, 25, 47);
+        doc.text(`TOTAL TO PAY: ${fmtMoney(report.grandTotal)}`, col2X + 4, tbY + 18.2);
 
-        // Column 3: Field Notes
+        // Col 3: Field Notes
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7);
+        doc.setFontSize(6.8);
         doc.setTextColor(100, 116, 139);
-        doc.text('FIELD NOTES', col3X + 4, tbY + 4.5);
+        doc.text('FIELD NOTES', col3X + 4, tbY + 4.3);
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(7.2);
         doc.setTextColor(51, 65, 85);
         const noteLines = doc.splitTextToSize(sketchNotes.trim() || 'No additional field notes.', pageW - 12 - col3X - 8);
-        doc.text(noteLines.slice(0, 2), col3X + 4, tbY + 9.5);
+        doc.text(noteLines.slice(0, 3), col3X + 4, tbY + 9);
 
-        // Footer
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(6.8);
         doc.setTextColor(148, 163, 184);
-        doc.text('Coastal VA Fencing  •  100% Fully Insured  •  Chesapeake, VA', pageW / 2, pageH - 2.5, { align: 'center' });
+        doc.text('Coastal VA Fencing  •  100% Fully Insured  •  Chesapeake, VA', pageW / 2, pageH - 2.3, { align: 'center' });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // PAGE 2: BROKEN-DOWN MATERIAL LIST & PRICE ESTIMATE REPORT
+        // ─────────────────────────────────────────────────────────────────────
+        doc.addPage('letter', 'landscape');
+
+        // Header Band Page 2
+        doc.setFillColor(10, 25, 47);
+        doc.rect(0, 0, pageW, 22, 'F');
+        doc.setFillColor(16, 185, 129);
+        doc.rect(0, 22, pageW, 1.2, 'F');
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(13.5);
+        doc.setTextColor(255, 255, 255);
+        doc.text('COASTAL VA FENCING  —  MATERIAL TAKEOFF & PRICE REPORT', 12, 11);
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(8);
+        doc.setTextColor(52, 211, 153);
+        doc.text(
+            `CLIENT: ${clientName || 'Valued Client'}   •   SITE: ${projectAddress || 'Site Location'}   •   FENCE HEIGHT: ${report.heightsSummary.toUpperCase()}`,
+            12,
+            17
+        );
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(8.5);
+        doc.setTextColor(226, 232, 240);
+        doc.text(`${dateStr}   |   PAGE 2 OF 2`, pageW - 12, 11, { align: 'right' });
+
+        doc.setFontSize(8);
+        doc.setTextColor(52, 211, 153);
+        doc.text('100% FULLY INSURED', pageW - 12, 17, { align: 'right' });
+
+        // 4 Top KPI Summary Cards
+        const cardY = 27;
+        const cardH = 21;
+        const cardGap = 4;
+        const cardW = (pageW - 24 - cardGap * 3) / 4;
+
+        // Card 1: Total To Pay (Highlight Navy/Emerald)
+        doc.setFillColor(10, 25, 47);
+        doc.roundedRect(12, cardY, cardW, cardH, 2.2, 2.2, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7);
+        doc.setTextColor(52, 211, 153);
+        doc.text('TOTAL ESTIMATED TO PAY', 16, cardY + 5.5);
+        doc.setFontSize(15);
+        doc.setTextColor(255, 255, 255);
+        doc.text(fmtMoney(report.grandTotal), 16, cardY + 13.5);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.8);
+        doc.setTextColor(148, 163, 184);
+        doc.text('Materials, Labor & Gates Included', 16, cardY + 18.2);
+
+        // Card 2: Fence Footage & Height
+        const c2X = 12 + (cardW + cardGap);
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(203, 213, 225);
+        doc.roundedRect(c2X, cardY, cardW, cardH, 2.2, 2.2, 'FD');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7);
+        doc.setTextColor(100, 116, 139);
+        doc.text('FENCE FOOTAGE & HEIGHT', c2X + 4, cardY + 5.5);
+        doc.setFontSize(12);
+        doc.setTextColor(15, 23, 42);
+        doc.text(`${report.totalBuildLF} LF  (${report.heightsSummary})`, c2X + 4, cardY + 12.8);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7.2);
+        doc.setTextColor(185, 28, 28);
+        doc.text(`Demolition: ${report.totalDemoLF} LF   •   Gates: ${report.singleGates}S / ${report.doubleGates}D`, c2X + 4, cardY + 18.2);
+
+        // Card 3: Posts Breakdown & Concrete
+        const c3X = 12 + (cardW + cardGap) * 2;
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(203, 213, 225);
+        doc.roundedRect(c3X, cardY, cardW, cardH, 2.2, 2.2, 'FD');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7);
+        doc.setTextColor(100, 116, 139);
+        doc.text('POSTS & CONCRETE BAGS', c3X + 4, cardY + 5.5);
+        doc.setFontSize(11.5);
+        doc.setTextColor(15, 23, 42);
+        doc.text(`${report.totalPosts} Posts  •  ${report.concreteBags} Bags`, c3X + 4, cardY + 12.8);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.9);
+        doc.setTextColor(71, 85, 105);
+        doc.text(`Corner: ${report.cornerPosts} | End: ${report.endPosts} | Line: ${report.linePosts} | Gate: ${report.gatePosts}`, c3X + 4, cardY + 18.2);
+
+        // Card 4: Panels / Pickets
+        const c4X = 12 + (cardW + cardGap) * 3;
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(203, 213, 225);
+        doc.roundedRect(c4X, cardY, cardW, cardH, 2.2, 2.2, 'FD');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(7);
+        doc.setTextColor(100, 116, 139);
+        doc.text('PANELS / SECTIONS & PICKETS', c4X + 4, cardY + 5.5);
+        doc.setFontSize(12);
+        doc.setTextColor(5, 150, 105);
+        doc.text(
+            report.totalWoodPickets > 0
+                ? `${report.totalPanels} Panels • ${report.totalWoodPickets} Pickets`
+                : `${report.totalPanels} Panels / Sections`,
+            c4X + 4,
+            cardY + 12.8
+        );
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7);
+        doc.setTextColor(71, 85, 105);
+        doc.text(
+            report.totalWoodRails > 0
+                ? `2×4×8' Rails: ${report.totalWoodRails} pcs`
+                : `Materials: ${report.groups.map(g => `${g.materialName.split(' ')[0]} ${g.heightFt}`).join(', ') || 'Demo Only'}`,
+            c4X + 4,
+            cardY + 18.2
+        );
+
+        // SECTION 1: PRICE ESTIMATE BREAKDOWN TABLE
+        let cursorY = cardY + cardH + 7;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(10, 25, 47);
+        doc.text('1. PRICE ESTIMATE BREAKDOWN (TOTAL TO PAY)', 12, cursorY);
+
+        const costRows = report.costLines.length > 0
+            ? report.costLines.map(line => [
+                line.description,
+                `${line.qty} ${line.unit}`,
+                `${fmtMoney(line.unitPrice)} / ${line.unit}`,
+                fmtMoney(line.subtotal)
+            ])
+            : [['No billable fence runs or gates drawn yet', '—', '—', '$0.00']];
+
+        autoTable(doc, {
+            startY: cursorY + 2.5,
+            margin: { left: 12, right: 12 },
+            head: [['Scope Description & Fence Height', 'Quantity', 'Unit Rate', 'Subtotal']],
+            body: costRows,
+            foot: [['TOTAL ESTIMATED INVESTMENT (AMOUNT TO PAY)', '', '', fmtMoney(report.grandTotal)]],
+            theme: 'grid',
+            headStyles: { fillColor: [10, 25, 47], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold', cellPadding: 2.3 },
+            bodyStyles: { fontSize: 8, textColor: [30, 41, 59], cellPadding: 2.1 },
+            footStyles: { fillColor: [236, 253, 245], textColor: [6, 95, 70], fontSize: 9, fontStyle: 'bold', cellPadding: 2.6 },
+            columnStyles: {
+                0: { cellWidth: 135 },
+                1: { halign: 'center', cellWidth: 35 },
+                2: { halign: 'right', cellWidth: 40 },
+                3: { halign: 'right', fontStyle: 'bold' }
+            }
+        });
+
+        cursorY = ((doc as any).lastAutoTable?.finalY || cursorY + 30) + 7;
+
+        // SECTION 2: BROKEN-DOWN MATERIAL LIST (CREW TAKEOFF)
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(9.5);
+        doc.setTextColor(10, 25, 47);
+        doc.text('2. BROKEN-DOWN MATERIAL LIST (CREW TAKEOFF — PANELS, POSTS, CONCRETE & PICKETS)', 12, cursorY);
+
+        const materialRows = report.materialList.length > 0
+            ? report.materialList.map(m => [m.item, m.specification, String(m.qty), m.unit, m.notes])
+            : [['No new-build materials required (Demo-only or empty sketch)', '—', '0', '—', '—']];
+
+        autoTable(doc, {
+            startY: cursorY + 2.5,
+            margin: { left: 12, right: 12, bottom: 14 },
+            head: [['Material Item', 'Specification / Height', 'Qty Needed', 'Unit', 'Crew Takeoff Notes']],
+            body: materialRows,
+            foot: [[
+                `POSTS SUMMARY: ${report.totalPosts} Total Posts (Corner: ${report.cornerPosts} | End: ${report.endPosts} | Line: ${report.linePosts} | Gate: ${report.gatePosts})`,
+                `Concrete: ${report.concreteBags} Bags`,
+                `${report.totalPanels}`,
+                'panels',
+                report.totalWoodPickets > 0 ? `Wood Pickets: ${report.totalWoodPickets} pcs` : `Height: ${report.heightsSummary}`
+            ]],
+            theme: 'striped',
+            headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold', cellPadding: 2.2 },
+            bodyStyles: { fontSize: 7.8, textColor: [30, 41, 59], cellPadding: 2.0 },
+            footStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontSize: 7.8, fontStyle: 'bold', cellPadding: 2.4 },
+            columnStyles: {
+                0: { fontStyle: 'bold', cellWidth: 62 },
+                1: { cellWidth: 74 },
+                2: { halign: 'center', fontStyle: 'bold', cellWidth: 22 },
+                3: { halign: 'center', cellWidth: 20 },
+                4: { cellWidth: 'auto' }
+            }
+        });
+
+        // Footer on final page(s)
+        const totalPages = doc.getNumberOfPages();
+        for (let p = 2; p <= totalPages; p++) {
+            doc.setPage(p);
+            doc.setFont('helvetica', 'normal');
+            doc.setFontSize(6.8);
+            doc.setTextColor(148, 163, 184);
+            doc.text(
+                'Coastal VA Fencing  •  100% Fully Insured  •  Chesapeake, VA  •  Material quantities are field estimates based on CAD layout; verify on site prior to ordering.',
+                pageW / 2,
+                pageH - 3,
+                { align: 'center' }
+            );
+        }
 
         const safeName = (projectAddress || clientName || 'Fence-Lead').replace(/[\\/:*?"<>|]/g, '').trim();
-        doc.save(`Fence Sketch - ${safeName}.pdf`);
+        doc.save(`Fence Takeoff & Layout - ${safeName}.pdf`);
     };
 
     const handleClearAll = () => {
@@ -1286,13 +1560,14 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         }
 
         const lenStr = el.lengthFt ? `${el.lengthFt}'` : '';
+        const hTag = el.heightFt || '6ft';
         const modeTag = mode === 'demo'
             ? 'DEMO'
             : mode === 'demo_and_build'
-                ? `DEMO+${matCfg.short.toUpperCase()}`
-                : matCfg.short;
+                ? `${hTag} DEMO+${matCfg.short.toUpperCase()}`
+                : `${hTag} ${matCfg.short}`;
         const badgeText = [lenStr, el.label || (lenStr ? modeTag : '')].filter(Boolean).join(' ');
-        const badgeW = Math.max(58, badgeText.length * 7 + 18);
+        const badgeW = Math.max(64, badgeText.length * 6.8 + 18);
 
         return (
             <g
@@ -1708,9 +1983,9 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
 
     const totalNewBuildDisplay = Math.round((summary.newBuildLF + summary.demoAndBuildLF) * 10) / 10;
 
-    return (
+    return createPortal(
         <div
-            className="fixed inset-0 bg-[#0b1220] z-[70] flex flex-col select-none overflow-hidden"
+            className="fixed inset-0 bg-[#0b1220] z-[9999] flex flex-col select-none overflow-hidden"
             style={{
                 height: '100dvh',
                 width: '100vw',
@@ -1782,10 +2057,33 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                         <span className="text-slate-400 font-bold uppercase text-[9px]">Gates:</span>
                         <span className="text-white font-black tabular-nums">{summary.singleGates}S / {summary.doubleGates}D</span>
                     </div>
+                    <span className="text-slate-700">|</span>
+                    <button
+                        type="button"
+                        onClick={() => setShowTakeoffModal(true)}
+                        className="flex items-center gap-1 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 px-2 py-0.5 rounded-lg text-emerald-300 font-black tabular-nums transition-all active:scale-95"
+                        title="View Full Material List (Panels, Posts, Concrete, Pickets) & Total Estimate"
+                    >
+                        <Package className="w-3 h-3" />
+                        <span>EST: ${takeoff.grandTotal.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</span>
+                    </button>
                 </div>
 
                 {/* Top Right Actions */}
                 <div className="flex items-center gap-1.5">
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setDraftRates({ ...fenceRates });
+                            setRatesSaveMsg(null);
+                            setShowPricingModal(true);
+                        }}
+                        className="bg-amber-500/15 hover:bg-amber-500/25 active:scale-95 text-amber-300 px-3 py-2 rounded-xl text-[11px] font-black flex items-center gap-1 border border-amber-400/35 min-h-[38px]"
+                        title="Edit Fence Prices (Synced with AI Estimator)"
+                    >
+                        <DollarSign className="w-3.5 h-3.5 text-amber-400" />
+                        <span className="hidden sm:inline">Prices</span>
+                    </button>
                     <button
                         type="button"
                         onClick={() => {
@@ -1884,23 +2182,44 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                                     </div>
 
                                     {activeWorkMode !== 'demo' && (
-                                        <div className="flex items-center gap-1">
-                                            {(Object.keys(MATERIAL_STYLES) as Exclude<FenceStyle, 'demo'>[]).map(mat => (
-                                                <button
-                                                    key={mat}
-                                                    type="button"
-                                                    onClick={() => setActiveMaterial(mat)}
-                                                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1.5 border transition-all active:scale-95 ${
-                                                        activeMaterial === mat
-                                                            ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
-                                                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                                                    }`}
-                                                >
-                                                    <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: MATERIAL_STYLES[mat].color }} />
-                                                    {MATERIAL_STYLES[mat].name}
-                                                </button>
-                                            ))}
-                                        </div>
+                                        <>
+                                            <div className="flex items-center gap-1">
+                                                {(Object.keys(MATERIAL_STYLES) as Exclude<FenceStyle, 'demo'>[]).map(mat => (
+                                                    <button
+                                                        key={mat}
+                                                        type="button"
+                                                        onClick={() => setActiveMaterial(mat)}
+                                                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1.5 border transition-all active:scale-95 ${
+                                                            activeMaterial === mat
+                                                                ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
+                                                                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                                                        }`}
+                                                    >
+                                                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: MATERIAL_STYLES[mat].color }} />
+                                                        {MATERIAL_STYLES[mat].name}
+                                                    </button>
+                                                ))}
+                                            </div>
+
+                                            {/* Fence Height Selector (4ft / 6ft / 8ft) */}
+                                            <div className="flex items-center bg-slate-100/90 p-0.5 rounded-xl border border-slate-200/80 gap-0.5">
+                                                <Ruler className="w-3 h-3 text-slate-400 mx-1" />
+                                                {(['4ft', '6ft', '8ft'] as FenceHeight[]).map(h => (
+                                                    <button
+                                                        key={h}
+                                                        type="button"
+                                                        onClick={() => setActiveHeight(h)}
+                                                        className={`px-2 py-1 rounded-lg text-[11px] font-black transition-all active:scale-95 ${
+                                                            activeHeight === h
+                                                                ? 'bg-teal-600 text-white shadow-sm'
+                                                                : 'text-slate-600 hover:bg-white'
+                                                        }`}
+                                                    >
+                                                        {h}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        </>
                                     )}
                                 </>
                             )}
@@ -2054,15 +2373,35 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                                                 </div>
 
                                                 {curMode !== 'demo' && (
-                                                    <select
-                                                        value={selectedElement.style === 'demo' ? 'wood' : selectedElement.style}
-                                                        onChange={(e) => updateElement(selectedElement.id, el => el.kind === 'fence' ? { ...el, style: e.target.value as FenceStyle } : el, true)}
-                                                        className="bg-slate-50 border border-slate-200 rounded-xl px-2 py-1.5 text-xs font-extrabold text-slate-700 outline-none"
-                                                    >
-                                                        {(Object.keys(MATERIAL_STYLES) as Exclude<FenceStyle, 'demo'>[]).map(st => (
-                                                            <option key={st} value={st}>{MATERIAL_STYLES[st].name}</option>
-                                                        ))}
-                                                    </select>
+                                                    <>
+                                                        <select
+                                                            value={selectedElement.style === 'demo' ? 'wood' : selectedElement.style}
+                                                            onChange={(e) => updateElement(selectedElement.id, el => el.kind === 'fence' ? { ...el, style: e.target.value as FenceStyle } : el, true)}
+                                                            className="bg-slate-50 border border-slate-200 rounded-xl px-2 py-1.5 text-xs font-extrabold text-slate-700 outline-none"
+                                                        >
+                                                            {(Object.keys(MATERIAL_STYLES) as Exclude<FenceStyle, 'demo'>[]).map(st => (
+                                                                <option key={st} value={st}>{MATERIAL_STYLES[st].name}</option>
+                                                            ))}
+                                                        </select>
+
+                                                        {/* Selected Fence Height Switch (4ft / 6ft / 8ft) */}
+                                                        <div className="flex items-center bg-slate-100 p-0.5 rounded-xl border border-slate-200 gap-0.5">
+                                                            {(['4ft', '6ft', '8ft'] as FenceHeight[]).map(h => (
+                                                                <button
+                                                                    key={h}
+                                                                    type="button"
+                                                                    onClick={() => updateElement(selectedElement.id, el => el.kind === 'fence' ? { ...el, heightFt: h } : el, true)}
+                                                                    className={`px-2 py-1 rounded-lg text-[10px] font-black transition-all active:scale-95 ${
+                                                                        (selectedElement.heightFt || '6ft') === h
+                                                                            ? 'bg-teal-600 text-white shadow'
+                                                                            : 'text-slate-600 hover:bg-white'
+                                                                    }`}
+                                                                >
+                                                                    {h}
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                    </>
                                                 )}
 
                                                 <button
@@ -2697,7 +3036,323 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     </div>
                 </div>
             )}
-        </div>
+
+            {/* ── LIVE MATERIAL TAKEOFF & TOTAL ESTIMATE PREVIEW MODAL ── */}
+            {showTakeoffModal && (
+                <div
+                    className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-[10000] flex items-center justify-center p-3 md:p-6 select-text"
+                    onClick={() => setShowTakeoffModal(false)}
+                >
+                    <div
+                        className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden"
+                        onClick={e => e.stopPropagation()}
+                    >
+                        <div className="bg-[#0a192f] text-white px-5 py-4 flex items-center justify-between border-b-2 border-emerald-500">
+                            <div>
+                                <div className="flex items-center gap-2">
+                                    <Package className="w-5 h-5 text-emerald-400" />
+                                    <h4 className="font-black text-sm uppercase tracking-wider">Material Takeoff & Price Estimate</h4>
+                                </div>
+                                <p className="text-[11px] text-slate-300 mt-0.5">
+                                    {clientName || 'Fencing Lead'} • Height: <span className="text-emerald-300 font-bold">{takeoff.heightsSummary}</span>
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowTakeoffModal(false)}
+                                className="p-2 rounded-xl hover:bg-white/10 text-slate-300 hover:text-white"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        <div className="p-5 overflow-y-auto space-y-5">
+                            {/* Top KPI Row */}
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                                <div className="bg-[#0a192f] text-white p-3.5 rounded-2xl">
+                                    <p className="text-[10px] font-black uppercase text-emerald-400">Total To Pay</p>
+                                    <p className="text-xl font-black mt-0.5 tabular-nums">
+                                        ${takeoff.grandTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    </p>
+                                </div>
+                                <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-2xl">
+                                    <p className="text-[10px] font-black uppercase text-slate-500">Panels / Pickets</p>
+                                    <p className="text-lg font-black text-slate-900 mt-0.5">{takeoff.totalPanels} Panels</p>
+                                    {takeoff.totalWoodPickets > 0 && (
+                                        <p className="text-[11px] font-bold text-amber-700">{takeoff.totalWoodPickets} Wood Pickets</p>
+                                    )}
+                                </div>
+                                <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-2xl">
+                                    <p className="text-[10px] font-black uppercase text-slate-500">Total Posts</p>
+                                    <p className="text-lg font-black text-slate-900 mt-0.5">{takeoff.totalPosts} Posts</p>
+                                    <p className="text-[10px] font-bold text-slate-600">
+                                        C:{takeoff.cornerPosts} • E:{takeoff.endPosts} • L:{takeoff.linePosts} • G:{takeoff.gatePosts}
+                                    </p>
+                                </div>
+                                <div className="bg-slate-50 border border-slate-200 p-3.5 rounded-2xl">
+                                    <p className="text-[10px] font-black uppercase text-slate-500">Concrete Bags</p>
+                                    <p className="text-lg font-black text-emerald-700 mt-0.5">{takeoff.concreteBags} Bags</p>
+                                    <p className="text-[10px] font-bold text-slate-500">50–60 lb Fast-Set</p>
+                                </div>
+                            </div>
+
+                            {/* Price Estimate Breakdown */}
+                            <div>
+                                <div className="flex items-center justify-between mb-2">
+                                    <h5 className="text-xs font-black uppercase tracking-wider text-slate-700">Price Breakdown (Synced with AI Estimator)</h5>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setShowTakeoffModal(false);
+                                            setDraftRates({ ...fenceRates });
+                                            setShowPricingModal(true);
+                                        }}
+                                        className="text-[11px] font-black text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2.5 py-1 rounded-lg flex items-center gap-1"
+                                    >
+                                        <DollarSign className="w-3 h-3" /> Edit Prices
+                                    </button>
+                                </div>
+                                <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                                    <table className="w-full text-xs">
+                                        <thead className="bg-slate-100 text-slate-600 font-black text-[10px] uppercase">
+                                            <tr>
+                                                <th className="text-left px-3 py-2">Scope Item</th>
+                                                <th className="text-center px-2 py-2">Qty</th>
+                                                <th className="text-right px-2 py-2">Rate</th>
+                                                <th className="text-right px-3 py-2">Subtotal</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {takeoff.costLines.length === 0 ? (
+                                                <tr>
+                                                    <td colSpan={4} className="px-3 py-4 text-center text-slate-400">
+                                                        Draw fence lines or gates to calculate estimate.
+                                                    </td>
+                                                </tr>
+                                            ) : (
+                                                takeoff.costLines.map(line => (
+                                                    <tr key={line.id} className="hover:bg-slate-50">
+                                                        <td className="px-3 py-2 font-bold text-slate-800">{line.description}</td>
+                                                        <td className="px-2 py-2 text-center font-semibold text-slate-600">{line.qty} {line.unit}</td>
+                                                        <td className="px-2 py-2 text-right text-slate-600">${line.unitPrice.toFixed(2)}</td>
+                                                        <td className="px-3 py-2 text-right font-black text-slate-900">
+                                                            ${line.subtotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                        </td>
+                                                    </tr>
+                                                ))
+                                            )}
+                                        </tbody>
+                                        <tfoot className="bg-emerald-50 border-t border-emerald-200">
+                                            <tr>
+                                                <td colSpan={3} className="px-3 py-2.5 font-black text-emerald-900 uppercase">Total Estimated Investment</td>
+                                                <td className="px-3 py-2.5 text-right font-black text-sm text-emerald-800">
+                                                    ${takeoff.grandTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                </td>
+                                            </tr>
+                                        </tfoot>
+                                    </table>
+                                </div>
+                            </div>
+
+                            {/* Broken-Down Material List */}
+                            <div>
+                                <h5 className="text-xs font-black uppercase tracking-wider text-slate-700 mb-2">Broken-Down Material List (Crew Takeoff)</h5>
+                                <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                                    <table className="w-full text-xs">
+                                        <thead className="bg-teal-700 text-white font-black text-[10px] uppercase">
+                                            <tr>
+                                                <th className="text-left px-3 py-2">Material</th>
+                                                <th className="text-left px-2 py-2">Specification</th>
+                                                <th className="text-center px-2 py-2">Qty</th>
+                                                <th className="text-left px-3 py-2">Notes</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-slate-100">
+                                            {takeoff.materialList.length === 0 ? (
+                                                <tr>
+                                                    <td colSpan={4} className="px-3 py-4 text-center text-slate-400">
+                                                        No new-build fence lines drawn yet.
+                                                    </td>
+                                                </tr>
+                                            ) : (
+                                                takeoff.materialList.map((m, i) => (
+                                                    <tr key={i} className="hover:bg-slate-50">
+                                                        <td className="px-3 py-2 font-black text-slate-800">{m.item}</td>
+                                                        <td className="px-2 py-2 text-slate-600">{m.specification}</td>
+                                                        <td className="px-2 py-2 text-center font-black text-teal-700 whitespace-nowrap">
+                                                            {m.qty} {m.unit}
+                                                        </td>
+                                                        <td className="px-3 py-2 text-slate-500 text-[11px]">{m.notes}</td>
+                                                    </tr>
+                                                ))
+                                            )}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setShowTakeoffModal(false)}
+                                className="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-bold"
+                            >
+                                Close
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setShowTakeoffModal(false);
+                                    handleDownloadPdf();
+                                }}
+                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
+                            >
+                                <FileText className="w-4 h-4" /> Download 2-Page PDF Report
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* ── EDIT FENCE PRICES MODAL (100% SYNCED WITH AI ESTIMATOR & SUPABASE) ── */}
+            {showPricingModal && (
+                <div
+                    className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-[10000] flex items-center justify-center p-3 md:p-6 select-text"
+                    onClick={() => setShowPricingModal(false)}
+                >
+                    <div
+                        className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden"
+                        onClick={e => e.stopPropagation()}
+                    >
+                        <div className="bg-[#0a192f] text-white px-5 py-4 flex items-center justify-between border-b-2 border-amber-400">
+                            <div>
+                                <div className="flex items-center gap-2">
+                                    <DollarSign className="w-5 h-5 text-amber-400" />
+                                    <h4 className="font-black text-sm uppercase tracking-wider">Edit Fence Prices (AI Estimator Sync)</h4>
+                                </div>
+                                <p className="text-[11px] text-slate-300 mt-0.5">
+                                    Changes here update both Fencing CAD Studio and AI Estimator across all devices.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowPricingModal(false)}
+                                className="p-2 rounded-xl hover:bg-white/10 text-slate-300 hover:text-white"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        <div className="p-5 overflow-y-auto space-y-4">
+                            {ratesSaveMsg && (
+                                <div className="bg-emerald-50 border border-emerald-300 text-emerald-800 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2">
+                                    <Check className="w-4 h-4 text-emerald-600" /> {ratesSaveMsg}
+                                </div>
+                            )}
+
+                            {/* Demo & Gates */}
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                {[
+                                    { key: 'demo' as keyof FenceRates, label: 'Demo ($/LF)', accent: 'border-rose-200 bg-rose-50/40' },
+                                    { key: 'gate_single' as keyof FenceRates, label: 'Single Gate ($ ea)', accent: 'border-emerald-200 bg-emerald-50/40' },
+                                    { key: 'gate_double' as keyof FenceRates, label: 'Double Gate ($ ea)', accent: 'border-emerald-200 bg-emerald-50/40' }
+                                ].map(item => (
+                                    <div key={item.key} className={`p-3 rounded-2xl border ${item.accent}`}>
+                                        <label className="block text-[10px] font-black uppercase text-slate-600 mb-1">{item.label}</label>
+                                        <div className="flex items-center bg-white border border-slate-300 rounded-xl px-2.5 py-1.5">
+                                            <span className="text-slate-400 font-black text-xs mr-1">$</span>
+                                            <input
+                                                type="number"
+                                                step="0.5"
+                                                min="0"
+                                                value={draftRates[item.key]}
+                                                onChange={e => setDraftRates(prev => ({ ...prev, [item.key]: parseFloat(e.target.value) || 0 }))}
+                                                className="w-full text-sm font-black text-slate-900 outline-none"
+                                            />
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+
+                            {/* Material x Height Grid */}
+                            <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                                <table className="w-full text-xs">
+                                    <thead className="bg-slate-100 text-slate-600 font-black text-[10px] uppercase">
+                                        <tr>
+                                            <th className="text-left px-3 py-2.5">Fence Material</th>
+                                            <th className="text-center px-2 py-2.5">4ft ($/LF)</th>
+                                            <th className="text-center px-2 py-2.5">6ft ($/LF)</th>
+                                            <th className="text-center px-2 py-2.5">8ft ($/LF)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                        {[
+                                            { name: 'Chain Link', k4: 'chainlink_4ft', k6: 'chainlink_6ft', k8: 'chainlink_8ft', dot: '#475569' },
+                                            { name: 'Wood Fence', k4: 'wood_4ft', k6: 'wood_6ft', k8: 'wood_8ft', dot: '#b45309' },
+                                            { name: 'Vinyl Fence', k4: 'vinyl_4ft', k6: 'vinyl_6ft', k8: 'vinyl_8ft', dot: '#0284c7' },
+                                            { name: 'Aluminum Fence', k4: 'aluminum_4ft', k6: 'aluminum_6ft', k8: 'aluminum_8ft', dot: '#0f172a' }
+                                        ].map(row => (
+                                            <tr key={row.name}>
+                                                <td className="px-3 py-2.5 font-black text-slate-800">
+                                                    <div className="flex items-center gap-2">
+                                                        <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: row.dot }} />
+                                                        {row.name}
+                                                    </div>
+                                                </td>
+                                                {([row.k4, row.k6, row.k8] as (keyof FenceRates)[]).map(k => (
+                                                    <td key={k} className="px-2 py-2">
+                                                        <div className="flex items-center bg-slate-50 border border-slate-300 rounded-xl px-2 py-1 focus-within:border-emerald-500 focus-within:bg-white">
+                                                            <span className="text-slate-400 font-bold mr-1">$</span>
+                                                            <input
+                                                                type="number"
+                                                                step="0.5"
+                                                                min="0"
+                                                                value={draftRates[k]}
+                                                                onChange={e => setDraftRates(prev => ({ ...prev, [k]: parseFloat(e.target.value) || 0 }))}
+                                                                className="w-full bg-transparent text-xs font-black text-slate-900 outline-none text-right"
+                                                            />
+                                                        </div>
+                                                    </td>
+                                                ))}
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setDraftRates({ ...DEFAULT_FENCE_RATES })}
+                                className="px-3 py-2 rounded-xl bg-slate-200/80 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                            >
+                                Reset Defaults
+                            </button>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowPricingModal(false)}
+                                    className="px-4 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold"
+                                >
+                                    Cancel
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleSavePricing}
+                                    disabled={isSavingRates}
+                                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
+                                >
+                                    <Save className="w-4 h-4" /> {isSavingRates ? 'Saving...' : 'Save & Sync Prices'}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>,
+        document.body
     );
 };
 

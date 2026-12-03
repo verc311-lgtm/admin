@@ -94,14 +94,22 @@ export const BOATLIFT_ITEMS: PricingItem[] = [
     { id: 'machinery_lift', label: 'Mobilization & Equipment', price: 3000.00, category: 'fee', isDefault: true, unit: 'fixed' },
 ];
 
-// --- FENCE ITEMS (Linear Feet) ---
+// --- FENCE ITEMS (Linear Feet & Gates - Synced with Fencing CAD Studio) ---
 export const FENCE_ITEMS: PricingItem[] = [
-    { id: 'chain_link', label: 'Chain Link Fence', price: 25.00, category: 'material', isDefault: false, unit: 'lf' },
-    { id: 'chain_link_6ft', label: 'Chain Link 6ft', price: 32.00, category: 'material', isDefault: false, unit: 'lf' },
-    { id: 'wood_fence_6ft', label: 'Wood Fence 6ft', price: 35.00, category: 'material', isDefault: true, unit: 'lf' },
-    { id: 'vinyl_fence_6ft', label: 'Vinyl Fence 6ft', price: 43.00, category: 'material', isDefault: false, unit: 'lf' },
-    { id: 'demolition_fence', label: 'Demolition Fence', price: 5.00, category: 'material', isDefault: false, unit: 'lf' },
-    { id: 'aluminum_fence_4ft', label: 'Aluminum Fence 4ft', price: 35.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'demolition_fence', label: 'Demolition Fence', price: 6.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'chain_link_4ft', label: 'Chain Link 4ft', price: 25.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'chain_link_6ft', label: 'Chain Link Fence 6ft', price: 35.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'chain_link_8ft', label: 'Chain Link Fence 8ft', price: 40.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'wood_fence_4ft', label: 'Wood Fence 4ft', price: 30.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'wood_fence_6ft', label: 'Wood Fence 6ft', price: 37.00, category: 'material', isDefault: true, unit: 'lf' },
+    { id: 'wood_fence_8ft', label: 'Wood Fence 8ft', price: 45.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'vinyl_fence_4ft', label: 'Vinyl Fence 4ft', price: 37.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'vinyl_fence_6ft', label: 'Vinyl Fence 6ft', price: 45.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'vinyl_fence_8ft', label: 'Vinyl Fence 8ft', price: 55.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'aluminum_fence_4ft', label: 'Aluminum Fence 4ft', price: 33.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'aluminum_fence_6ft', label: 'Aluminum Fence 6ft', price: 42.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'gate_single', label: 'Gate Single', price: 470.00, category: 'material', isDefault: false, unit: 'fixed' },
+    { id: 'gate_double', label: 'Gate Double', price: 850.00, category: 'material', isDefault: false, unit: 'fixed' },
 ];
 
 export const DEFAULT_CATALOG: Record<string, PricingItem[]> = {
