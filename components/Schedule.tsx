@@ -287,6 +287,19 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [sketchModalOpen, setSketchModalOpen] = useState(false);
     const [sketchTargetMode, setSketchTargetMode] = useState<'new_lead' | 'selected_project'>('new_lead');
 
+    const activeSketchInitialData = useMemo<FenceSketchData | null>(() => {
+        if (sketchTargetMode === 'new_lead') {
+            return newLeadSketch?.data || null;
+        }
+        if (!selectedProject?.pm_data) return null;
+        try {
+            const parsed = JSON.parse(selectedProject.pm_data);
+            return parsed?.fenceSketch || null;
+        } catch {
+            return null;
+        }
+    }, [sketchTargetMode, newLeadSketch, selectedProject?.id, selectedProject?.pm_data]);
+
     const updateNewLeadSketch = (val: { data: FenceSketchData; image: string } | null) => {
         setNewLeadSketch(val);
         try {
@@ -4225,11 +4238,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                 isOpen={sketchModalOpen}
                 onClose={() => setSketchModalOpen(false)}
                 onSave={handleSaveFenceSketch}
-                initialData={
-                    sketchTargetMode === 'new_lead'
-                        ? (newLeadSketch?.data || null)
-                        : (selectedProject ? (getPMData(selectedProject).fenceSketch || null) : null)
-                }
+                initialData={activeSketchInitialData}
                 clientName={
                     sketchTargetMode === 'new_lead'
                         ? newLeadForm.customerName

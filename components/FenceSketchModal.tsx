@@ -117,7 +117,7 @@ export interface FenceSketchData {
 interface FenceSketchModalProps {
     isOpen: boolean;
     onClose: () => void;
-    onSave: (sketchData: FenceSketchData, previewDataUrl: string) => void;
+    onSave: (sketchData: FenceSketchData, previewDataUrl: string) => Promise<void> | void;
     initialData?: FenceSketchData | null;
     clientName?: string;
     projectAddress?: string;
@@ -249,11 +249,17 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     const textInputRef = useRef<HTMLInputElement | null>(null);
 
     const [elements, setElements] = useState<SketchElement[]>(initialData?.elements || []);
-    const [history, setHistory] = useState<SketchElement[][]>([initialData?.elements || []]);
-    const [historyIndex, setHistoryIndex] = useState(0);
+    const [historyState, setHistoryState] = useState<{ stack: SketchElement[][]; index: number }>({
+        stack: [initialData?.elements || []],
+        index: 0
+    });
+    const historyIndex = historyState.index;
+    const historyLength = historyState.stack.length;
+
     const [sketchNotes, setSketchNotes] = useState(initialData?.notes || '');
     const [bgImage, setBgImage] = useState<SketchBackgroundImage | null>(initialData?.backgroundImage || null);
     const [showBgControls, setShowBgControls] = useState(false);
+    const [isSaving, setIsSaving] = useState(false);
 
     // Drawing Tools
     const [activeTool, setActiveTool] = useState<ToolType>('fence');
@@ -277,10 +283,10 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     const [snapIndicator, setSnapIndicator] = useState<{ x: number; y: number } | null>(null);
     const [lastChainPoint, setLastChainPoint] = useState<{ x: number; y: number } | null>(null);
 
-    // Viewport Zoom & Pan
+    // Viewport Zoom & Pan (tracks ONLY touch fingers so Apple Pencil is never interrupted by palm/stale pointers)
     const [zoom, setZoom] = useState(1);
     const [pan, setPan] = useState({ x: 0, y: 0 });
-    const activePointersRef = useRef<Map<number, { x: number; y: number; type: string }>>(new Map());
+    const activeTouchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
     const pinchStartRef = useRef<{ dist: number; zoom: number; midX: number; midY: number; panX: number; panY: number } | null>(null);
 
     const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -289,6 +295,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     const [dragState, setDragState] = useState<{
         mode: 'move' | 'endpoint1' | 'endpoint2' | 'resize' | 'draw_fence' | 'draw_box' | 'draw_freehand' | 'pan';
         pointerId: number;
+        pointerType: string;
         elementId?: string;
         startX: number;
         startY: number;
@@ -298,26 +305,44 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         origElement?: SketchElement;
     } | null>(null);
 
-    // Lock body scroll on iPad Safari while Studio is open
+    // Lock body scroll on iPad Safari & prevent stale touch pointer leaks
     useEffect(() => {
         if (!isOpen) return;
         const prevOverflow = document.body.style.overflow;
         const prevTouch = document.body.style.touchAction;
         document.body.style.overflow = 'hidden';
         document.body.style.touchAction = 'none';
+
+        const cleanupTouch = (ev: PointerEvent) => {
+            if (activeTouchPointersRef.current.has(ev.pointerId)) {
+                activeTouchPointersRef.current.delete(ev.pointerId);
+                if (activeTouchPointersRef.current.size < 2) {
+                    pinchStartRef.current = null;
+                }
+            }
+        };
+        window.addEventListener('pointerup', cleanupTouch, true);
+        window.addEventListener('pointercancel', cleanupTouch, true);
+
         return () => {
             document.body.style.overflow = prevOverflow;
             document.body.style.touchAction = prevTouch;
+            window.removeEventListener('pointerup', cleanupTouch, true);
+            window.removeEventListener('pointercancel', cleanupTouch, true);
+            activeTouchPointersRef.current.clear();
+            pinchStartRef.current = null;
         };
     }, [isOpen]);
 
-    // Sync initialData on open
+    // CRITICAL FIX: Hydrate initialData ONLY ONCE when modal transitions closed -> open!
+    // Never overwrite active drawing when background Supabase polling re-renders parent every 10s!
+    const wasOpenRef = useRef(false);
     useEffect(() => {
-        if (isOpen) {
+        if (isOpen && !wasOpenRef.current) {
+            wasOpenRef.current = true;
             const initEls = initialData?.elements ? JSON.parse(JSON.stringify(initialData.elements)) : [];
             setElements(initEls);
-            setHistory([initEls]);
-            setHistoryIndex(0);
+            setHistoryState({ stack: [initEls], index: 0 });
             setSketchNotes(initialData?.notes || '');
             setBgImage(initialData?.backgroundImage || null);
             setSelectedId(null);
@@ -328,36 +353,47 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             setLastChainPoint(null);
             setPresentationMode(false);
             setShowBgControls(false);
+            setIsSaving(false);
+            activeTouchPointersRef.current.clear();
+            pinchStartRef.current = null;
+        } else if (!isOpen && wasOpenRef.current) {
+            wasOpenRef.current = false;
         }
     }, [isOpen, initialData]);
 
+    // Atomic Undo/Redo history stack (never loses strokes or drifts out of sync)
     const pushHistory = useCallback((nextElements: SketchElement[]) => {
-        setHistory(prev => {
-            const sliced = prev.slice(0, historyIndex + 1);
-            return [...sliced, nextElements];
+        const cloned = JSON.parse(JSON.stringify(nextElements)) as SketchElement[];
+        setElements(cloned);
+        setHistoryState(prev => {
+            const sliced = prev.stack.slice(0, prev.index + 1);
+            return {
+                stack: [...sliced, cloned],
+                index: sliced.length
+            };
         });
-        setHistoryIndex(prev => prev + 1);
-        setElements(nextElements);
-    }, [historyIndex]);
+    }, []);
 
     const handleUndo = useCallback(() => {
-        if (historyIndex > 0) {
-            const nextIdx = historyIndex - 1;
-            setHistoryIndex(nextIdx);
-            setElements(history[nextIdx]);
+        setHistoryState(prev => {
+            if (prev.index <= 0) return prev;
+            const nextIdx = prev.index - 1;
+            setElements(prev.stack[nextIdx]);
             setSelectedId(null);
             setLastChainPoint(null);
-        }
-    }, [historyIndex, history]);
+            return { ...prev, index: nextIdx };
+        });
+    }, []);
 
     const handleRedo = useCallback(() => {
-        if (historyIndex < history.length - 1) {
-            const nextIdx = historyIndex + 1;
-            setHistoryIndex(nextIdx);
-            setElements(history[nextIdx]);
+        setHistoryState(prev => {
+            if (prev.index >= prev.stack.length - 1) return prev;
+            const nextIdx = prev.index + 1;
+            setElements(prev.stack[nextIdx]);
             setSelectedId(null);
-        }
-    }, [historyIndex, history]);
+            return { ...prev, index: nextIdx };
+        });
+    }, []);
 
     const selectedElement = useMemo(
         () => elements.find(e => e.id === selectedId) || null,
@@ -577,24 +613,32 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             setPencilDetected(true);
         }
 
-        activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
-
-        // 2-Finger Pinch-to-Zoom & Pan on iPad Pro
-        if (activePointersRef.current.size === 2) {
-            const pts = Array.from(activePointersRef.current.values()) as { x: number; y: number; type: string }[];
-            const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-            pinchStartRef.current = {
-                dist: Math.max(10, dist),
-                zoom,
-                midX: (pts[0].x + pts[1].x) / 2,
-                midY: (pts[0].y + pts[1].y) / 2,
-                panX: pan.x,
-                panY: pan.y
-            };
-            setDraftElement(null);
-            setDragState(null);
-            setSnapIndicator(null);
+        // If Apple Pencil is actively drawing, ignore accidental palm/finger touches completely!
+        if (dragState && dragState.pointerType === 'pen' && e.pointerType === 'touch') {
             return;
+        }
+
+        // Track ONLY touch fingers for 2-finger pinch-zoom (never mix pen or mouse into pinch tracker!)
+        if (e.pointerType === 'touch') {
+            activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+            // 2-Finger Pinch-to-Zoom & Pan on iPad Pro
+            if (activeTouchPointersRef.current.size === 2) {
+                const pts = Array.from(activeTouchPointersRef.current.values());
+                const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                pinchStartRef.current = {
+                    dist: Math.max(10, dist),
+                    zoom,
+                    midX: (pts[0].x + pts[1].x) / 2,
+                    midY: (pts[0].y + pts[1].y) / 2,
+                    panX: pan.x,
+                    panY: pan.y
+                };
+                setDraftElement(null);
+                setDragState(null);
+                setSnapIndicator(null);
+                return;
+            }
         }
 
         if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -605,6 +649,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             setDragState({
                 mode: 'pan',
                 pointerId: e.pointerId,
+                pointerType: e.pointerType,
                 startX: 0,
                 startY: 0,
                 startClientX: e.clientX,
@@ -646,7 +691,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 label: ''
             };
             setDraftElement(newFence);
-            setDragState({ mode: 'draw_fence', pointerId: e.pointerId, startX: startPt.x, startY: startPt.y });
+            setDragState({ mode: 'draw_fence', pointerId: e.pointerId, pointerType: e.pointerType, startX: startPt.x, startY: startPt.y });
             try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
             return;
         }
@@ -666,7 +711,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 strokeColor: preset.stroke
             };
             setDraftElement(newBox);
-            setDragState({ mode: 'draw_box', pointerId: e.pointerId, startX: snapped.x, startY: snapped.y });
+            setDragState({ mode: 'draw_box', pointerId: e.pointerId, pointerType: e.pointerType, startX: snapped.x, startY: snapped.y });
             try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
             return;
         }
@@ -754,7 +799,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 strokeWidth: e.pointerType === 'pen' && e.pressure > 0 ? Math.max(2, Math.min(5, e.pressure * 5)) : 2.8
             };
             setDraftElement(newPath);
-            setDragState({ mode: 'draw_freehand', pointerId: e.pointerId, startX: raw.x, startY: raw.y });
+            setDragState({ mode: 'draw_freehand', pointerId: e.pointerId, pointerType: e.pointerType, startX: raw.x, startY: raw.y });
             try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
         }
     };
@@ -763,7 +808,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         if (presentationMode) return;
 
         // Apple Pencil Hover & Mouse CAD Precision Reticle (when not actively dragging)
-        if (!dragState && activePointersRef.current.size === 0 && (e.pointerType === 'pen' || e.pointerType === 'mouse')) {
+        if (!dragState && activeTouchPointersRef.current.size === 0 && (e.pointerType === 'pen' || e.pointerType === 'mouse')) {
             if (e.pointerType === 'pen' && !pencilDetected) setPencilDetected(true);
             if (activeTool === 'fence' || activeTool === 'box' || activeTool === 'gate_single' || activeTool === 'gate_double') {
                 const rawHover = clientToSvg(e.clientX, e.clientY);
@@ -774,13 +819,13 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             }
         }
 
-        if (activePointersRef.current.has(e.pointerId)) {
-            activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+        if (e.pointerType === 'touch' && activeTouchPointersRef.current.has(e.pointerId)) {
+            activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         }
 
         // 2-Finger Pinch-Zoom & Pan
-        if (activePointersRef.current.size === 2 && pinchStartRef.current) {
-            const pts = Array.from(activePointersRef.current.values()) as { x: number; y: number; type: string }[];
+        if (activeTouchPointersRef.current.size === 2 && pinchStartRef.current) {
+            const pts = Array.from(activeTouchPointersRef.current.values());
             const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
             const midX = (pts[0].x + pts[1].x) / 2;
             const midY = (pts[0].y + pts[1].y) / 2;
@@ -914,9 +959,11 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     };
 
     const handleCanvasPointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
-        activePointersRef.current.delete(e.pointerId);
-        if (activePointersRef.current.size < 2) {
-            pinchStartRef.current = null;
+        if (e.pointerType === 'touch') {
+            activeTouchPointersRef.current.delete(e.pointerId);
+            if (activeTouchPointersRef.current.size < 2) {
+                pinchStartRef.current = null;
+            }
         }
 
         setSnapIndicator(null);
@@ -1000,6 +1047,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         setDragState({
             mode,
             pointerId: e.pointerId,
+            pointerType: e.pointerType,
             elementId: el.id,
             startX: snapped.x,
             startY: snapped.y,
@@ -1054,21 +1102,29 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     };
 
     const handleSaveSketch = async () => {
+        if (isSaving) return;
+        setIsSaving(true);
         const prevSelected = selectedId;
         setSelectedId(null);
         setHoverPoint(null);
         setTimeout(async () => {
-            const pngUrl = await exportCanvasToPng();
-            const payload: FenceSketchData = {
-                elements,
-                notes: sketchNotes,
-                backgroundImage: bgImage,
-                updatedAt: new Date().toISOString(),
-                summary: computeSketchSummary(elements)
-            };
-            onSave(payload, pngUrl);
-            setSelectedId(prevSelected);
-        }, 25);
+            try {
+                const pngUrl = await exportCanvasToPng();
+                const payload: FenceSketchData = {
+                    elements,
+                    notes: sketchNotes,
+                    backgroundImage: bgImage,
+                    updatedAt: new Date().toISOString(),
+                    summary: computeSketchSummary(elements)
+                };
+                await onSave(payload, pngUrl);
+            } catch (err) {
+                console.error('Error saving sketch:', err);
+                setSelectedId(prevSelected);
+            } finally {
+                setIsSaving(false);
+            }
+        }, 30);
     };
 
     const handleDownloadPng = async () => {
@@ -1767,9 +1823,10 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     <button
                         type="button"
                         onClick={handleSaveSketch}
-                        className="bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 active:scale-95 text-slate-950 px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg shadow-emerald-500/25 min-h-[38px]"
+                        disabled={isSaving}
+                        className="bg-gradient-to-r from-emerald-500 to-teal-400 hover:from-emerald-400 hover:to-teal-300 disabled:opacity-60 active:scale-95 text-slate-950 px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg shadow-emerald-500/25 min-h-[38px]"
                     >
-                        <Save className="w-4 h-4" /> Save
+                        <Save className="w-4 h-4" /> {isSaving ? 'Saving...' : 'Save'}
                     </button>
                     <button
                         type="button"
@@ -2530,7 +2587,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                         <button
                             type="button"
                             onClick={handleRedo}
-                            disabled={historyIndex >= history.length - 1}
+                            disabled={historyIndex >= historyLength - 1}
                             className="w-9 h-9 rounded-xl hover:bg-white/10 disabled:opacity-30 flex items-center justify-center active:scale-90"
                             title="Redo"
                         >
@@ -2632,9 +2689,10 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                         <button
                             type="button"
                             onClick={handleSaveSketch}
-                            className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95"
+                            disabled={isSaving}
+                            className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95"
                         >
-                            <Save className="w-4 h-4" /> Save Sketch to Lead
+                            <Save className="w-4 h-4" /> {isSaving ? 'Saving...' : 'Save Sketch to Lead'}
                         </button>
                     </div>
                 </div>
