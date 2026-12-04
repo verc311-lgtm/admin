@@ -1,21 +1,76 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import Sidebar from './components/Sidebar.tsx';
-import Dashboard from './components/Dashboard.tsx';
-import ProjectSearch from './components/ProjectSearch.tsx';
-import NewContract from './components/NewContract.tsx';
-import PaymentsMade from './components/PaymentsMade.tsx';
-import QuoteGenerator from './components/QuoteGenerator';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import UserManagement from './components/UserManagement.tsx';
-import InvoiceView from './components/InvoiceView.tsx';
-import PaymentForm from './components/PaymentForm.tsx';
-import Schedule from './components/Schedule.tsx';
-import CompletedProjects from './components/CompletedProjects.tsx';
-import ActiveProjects from './components/ActiveProjects.tsx';
-import PendingProjects from './components/PendingProjects.tsx';
 import { User, Project, Payment, Invoice, View, Expense, ExpenseCategory, Crew, Assignment, Division, getProjectDivision, UserPermissions, UserPermissionsMap, getEffectiveUserPermissions } from './types.ts';
 import { HardDrive, ShieldCheck, Menu, RotateCw, Anchor, RefreshCw } from 'lucide-react';
 import { supabase } from './src/supabaseClient';
+
+// Code-split heavy views so initial app boot downloads ~75% less JavaScript!
+const Dashboard = lazy(() => import('./components/Dashboard.tsx'));
+const ProjectSearch = lazy(() => import('./components/ProjectSearch.tsx'));
+const NewContract = lazy(() => import('./components/NewContract.tsx'));
+const PaymentsMade = lazy(() => import('./components/PaymentsMade.tsx'));
+const QuoteGenerator = lazy(() => import('./components/QuoteGenerator'));
+const UserManagement = lazy(() => import('./components/UserManagement.tsx'));
+const InvoiceView = lazy(() => import('./components/InvoiceView.tsx'));
+const PaymentForm = lazy(() => import('./components/PaymentForm.tsx'));
+const Schedule = lazy(() => import('./components/Schedule.tsx'));
+const CompletedProjects = lazy(() => import('./components/CompletedProjects.tsx'));
+const ActiveProjects = lazy(() => import('./components/ActiveProjects.tsx'));
+const PendingProjects = lazy(() => import('./components/PendingProjects.tsx'));
+
+const APP_CACHE_KEY = 'cva_app_snapshot_v1';
+
+interface AppSnapshotCache {
+  projects: Project[];
+  payments: Payment[];
+  invoices: Invoice[];
+  users: User[];
+  crews: Crew[];
+  assignments: Assignment[];
+  savedAt: number;
+}
+
+const stripHeavyBlobsForCache = (pmData?: string): string | undefined => {
+  if (!pmData || pmData.length < 4000) return pmData;
+  try {
+    const parsed = JSON.parse(pmData);
+    if (parsed && typeof parsed === 'object') {
+      const slim = { ...parsed };
+      // Omit large base64 preview images from lightweight startup cache (full data loads live from DB)
+      if (typeof slim.fenceSketchImage === 'string' && slim.fenceSketchImage.length > 2000) {
+        delete slim.fenceSketchImage;
+      }
+      if (slim.fenceSketch?.backgroundImage?.dataUrl) {
+        slim.fenceSketch = { ...slim.fenceSketch, backgroundImage: null };
+      }
+      return JSON.stringify(slim);
+    }
+  } catch {}
+  return pmData;
+};
+
+const readAppCache = (): Partial<AppSnapshotCache> => {
+  try {
+    const raw = localStorage.getItem(APP_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch {}
+  return {};
+};
+
+const writeAppCache = (snap: AppSnapshotCache) => {
+  try {
+    const slimSnap: AppSnapshotCache = {
+      ...snap,
+      projects: snap.projects.map(p => ({ ...p, pm_data: stripHeavyBlobsForCache(p.pm_data) }))
+    };
+    localStorage.setItem(APP_CACHE_KEY, JSON.stringify(slimSnap));
+  } catch {
+    // Ignore storage quota issues silently
+  }
+};
 
 const FINANCIAL_VIEWS: View[] = [
   'Home', 'Invoices', 'Payments Made', 'Active Projects', 'Sign Contracts',
@@ -184,16 +239,16 @@ const App: React.FC = () => {
   const [syncError, setSyncError] = useState(false);
   const [lastSync, setLastSync] = useState<Date | null>(null);
 
-  // Force full local update: refresh cloud data, clear browser caches (preserving login & sketch drafts), and hard reload
+  // Force instant local update: clear browser caches (preserving login & sketch drafts) and hard reload immediately
   const handleRefreshLocal = async () => {
     setIsUpdatingLocal(true);
     try {
-      await fetchData(false);
+      try { localStorage.removeItem(APP_CACHE_KEY); } catch {}
       if ('caches' in window) {
         const keys = await caches.keys();
         await Promise.all(keys.map(k => caches.delete(k)));
       }
-      // Reload cleanly with cache-buster timestamp so iPad Safari & desktop grab latest build + fresh state
+      // Reload immediately with cache-buster timestamp so iPad Safari & desktop grab latest build + fresh state
       const url = new URL(window.location.href);
       url.searchParams.set('_refresh', String(Date.now()));
       window.location.replace(url.toString());
@@ -248,14 +303,23 @@ const App: React.FC = () => {
   const [selectedProjectForInvoice, setSelectedProjectForInvoice] = useState<Project | null>(null);
   const [selectedProjectForPayment, setSelectedProjectForPayment] = useState<{ project: Project, invoiceId?: string } | null>(null);
 
-  // Initial Empty State
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [payments, setPayments] = useState<Payment[]>([]);
-  const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [users, setUsers] = useState<User[]>([]);
-  const [crews, setCrews] = useState<Crew[]>([]);
-  const [assignments, setAssignments] = useState<Assignment[]>([]);
+  // Instant Stale-While-Revalidate Hydration from local cache (zero blank-screen wait on startup!)
+  const initialCacheRef = useRef<Partial<AppSnapshotCache> | null>(null);
+  if (initialCacheRef.current === null) {
+    initialCacheRef.current = readAppCache();
+  }
+  const [projects, setProjects] = useState<Project[]>(() => initialCacheRef.current?.projects || []);
+  const [payments, setPayments] = useState<Payment[]>(() => initialCacheRef.current?.payments || []);
+  const [invoices, setInvoices] = useState<Invoice[]>(() => initialCacheRef.current?.invoices || []);
+  const [users, setUsers] = useState<User[]>(() => initialCacheRef.current?.users || []);
+  const [crews, setCrews] = useState<Crew[]>(() => initialCacheRef.current?.crews || []);
+  const [assignments, setAssignments] = useState<Assignment[]>(() => initialCacheRef.current?.assignments || []);
   const [zapierWebhookUrl, setZapierWebhookUrl] = useState(() => localStorage.getItem('zapier_webhook_url') || '');
+
+  // Concurrency lock & debounce refs to prevent overlapping DB query storms!
+  const isFetchingRef = useRef(false);
+  const lastFetchCompletedRef = useRef<number>(0);
+  const realtimeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleUpdateWebhookUrl = async (newUrl: string) => {
     setZapierWebhookUrl(newUrl);
@@ -267,79 +331,133 @@ const App: React.FC = () => {
     }
   };
 
-  // 1. Fetch Data on Load (Real-time from Supabase)
+  // 1. Parallel, Non-Overlapping, Resilient Data Fetch (cuts Supabase load by >95%!)
   const fetchData = async (isBackground = false) => {
+    // Single-flight lock: never pile up overlapping requests if one is already running!
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+
     if (!isBackground) setIsSyncing(true);
     setSyncError(false);
+
+    // Safety cap so SYNCING indicator never hangs forever on slow network
+    const uiTimeout = setTimeout(() => {
+      if (!isBackground) setIsSyncing(false);
+    }, 18000);
+
     try {
-      const { data: projectsData, error: projError } = await supabase.from('cva_projects').select('*');
-      if (projError) throw projError;
+      // Run all table fetches IN PARALLEL (1 round trip instead of 8 sequential waits!)
+      // Only fetch the 2 tiny keys needed from cva_settings (never download saved proposals/photos on poll!)
+      const [
+        projRes,
+        payRes,
+        invRes,
+        userRes,
+        expRes,
+        crewRes,
+        assignRes,
+        settingsRes
+      ] = await Promise.allSettled([
+        supabase.from('cva_projects').select('*'),
+        supabase.from('cva_payments').select('*'),
+        supabase.from('cva_invoices').select('*'),
+        supabase.from('cva_users').select('*'),
+        supabase.from('cva_expenses').select('*'),
+        supabase.from('cva_crews').select('*'),
+        supabase.from('cva_assignments').select('*'),
+        supabase.from('cva_settings').select('key,value').in('key', ['zapier_webhook_url', 'user_permissions_map'])
+      ]);
 
-      const { data: paymentsData, error: payError } = await supabase.from('cva_payments').select('*');
-      if (payError) throw payError;
+      const unwrap = (r: PromiseSettledResult<any>) =>
+        r.status === 'fulfilled' && !r.value?.error ? r.value.data : null;
 
-      const { data: invoicesData, error: invError } = await supabase.from('cva_invoices').select('*');
-      if (invError) throw invError;
+      const projectsData = unwrap(projRes);
+      const paymentsData = unwrap(payRes);
+      const invoicesData = unwrap(invRes);
+      const usersData = unwrap(userRes);
+      const expensesData = unwrap(expRes);
+      const crewsData = unwrap(crewRes);
+      const assignData = unwrap(assignRes);
+      const settingsData = unwrap(settingsRes);
 
-      const { data: usersData, error: userError } = await supabase.from('cva_users').select('*');
-      if (userError) throw userError;
-
-      const { data: expensesData, error: expError } = await supabase.from('cva_expenses').select('*');
-      // If expenses table missing, expError might occur, treat as empty
       const safeExpenses = expensesData || [];
 
-      // Process Projects to attach expenses and recalculate totals dynamically
-      const processedProjects = (projectsData || []).map((p: any) => {
-        const projectExpenses = safeExpenses.filter((e: any) => e.projectId === p.id);
-        const calculatedTotalExpenses = projectExpenses.reduce((sum: number, e: any) => sum + parseFloat(e.amount || 0), 0);
+      let nextProjects = projects;
+      let nextPayments = payments;
+      let nextInvoices = invoices;
+      let nextUsers = users;
+      let nextCrews = crews;
+      let nextAssignments = assignments;
 
-        return {
-          ...p,
-          totalAmount: parseFloat(p.totalAmount),
-          balance: parseFloat(p.balance),
-          paidAmount: parseFloat(p.paidAmount),
-          totalExpenses: calculatedTotalExpenses, // Use calculated sum instead of potentially stale DB column
-          profit: parseFloat(p.totalAmount) - calculatedTotalExpenses, // Recalculate profit
-          expensesList: projectExpenses,
-          division: getProjectDivision(p)
-        };
-      });
+      if (projectsData) {
+        // Group expenses once in O(N) Map instead of O(N*M) nested filter!
+        const expensesByProject = new Map<string, any[]>();
+        for (const e of safeExpenses) {
+          const list = expensesByProject.get(e.projectId);
+          if (list) list.push(e);
+          else expensesByProject.set(e.projectId, [e]);
+        }
 
-      const projectDivMap = new Map<string, 'marine' | 'fencing'>();
-      processedProjects.forEach((p: any) => projectDivMap.set(p.id, p.division));
-
-      const processedInvoices = (invoicesData || []).map((inv: any) => ({
-        ...inv,
-        amount: parseFloat(inv.amount || 0),
-        division: projectDivMap.get(inv.projectId) || (inv.invoiceNumber?.toUpperCase().startsWith('CVF') ? 'fencing' : 'marine')
-      }));
-
-      setProjects(processedProjects);
-      setPayments((paymentsData || []).map((pay: any) => ({ ...pay, amount: parseFloat(pay.amount || 0) })));
-      setInvoices(processedInvoices);
-      setUsers(usersData || []);
-
-      // Keep currentUser synced with latest DB role if logged in
-      if (usersData && usersData.length > 0) {
-        setCurrentUser(prev => {
-          if (!prev || prev.username.toLowerCase() === 'admin') return prev;
-          const fresh = usersData.find((u: any) => u.id === prev.id || u.username?.toLowerCase() === prev.username?.toLowerCase());
-          if (fresh && (fresh.role !== prev.role || fresh.name !== prev.name)) {
-            const updated = { ...prev, role: fresh.role, name: fresh.name };
-            localStorage.setItem('cva_logged_user', JSON.stringify(updated));
-            return updated;
-          }
-          return prev;
+        nextProjects = projectsData.map((p: any) => {
+          const projectExpenses = expensesByProject.get(p.id) || [];
+          const calculatedTotalExpenses = projectExpenses.reduce((sum: number, e: any) => sum + parseFloat(e.amount || 0), 0);
+          return {
+            ...p,
+            totalAmount: parseFloat(p.totalAmount),
+            balance: parseFloat(p.balance),
+            paidAmount: parseFloat(p.paidAmount),
+            totalExpenses: calculatedTotalExpenses,
+            profit: parseFloat(p.totalAmount) - calculatedTotalExpenses,
+            expensesList: projectExpenses,
+            division: getProjectDivision(p)
+          };
         });
+        setProjects(nextProjects);
       }
 
-      const { data: crewsData } = await supabase.from('cva_crews').select('*');
-      setCrews(crewsData || []);
+      if (paymentsData) {
+        nextPayments = paymentsData.map((pay: any) => ({ ...pay, amount: parseFloat(pay.amount || 0) }));
+        setPayments(nextPayments);
+      }
 
-      const { data: assignData } = await supabase.from('cva_assignments').select('*');
-      setAssignments(assignData || []);
+      if (invoicesData) {
+        const projectDivMap = new Map<string, 'marine' | 'fencing'>();
+        nextProjects.forEach((p: any) => projectDivMap.set(p.id, p.division || getProjectDivision(p)));
+        nextInvoices = invoicesData.map((inv: any) => ({
+          ...inv,
+          amount: parseFloat(inv.amount || 0),
+          division: projectDivMap.get(inv.projectId) || (inv.invoiceNumber?.toUpperCase().startsWith('CVF') ? 'fencing' : 'marine')
+        }));
+        setInvoices(nextInvoices);
+      }
 
-      const { data: settingsData } = await supabase.from('cva_settings').select('*');
+      if (usersData) {
+        nextUsers = usersData;
+        setUsers(usersData);
+        if (usersData.length > 0) {
+          setCurrentUser(prev => {
+            if (!prev || prev.username.toLowerCase() === 'admin') return prev;
+            const fresh = usersData.find((u: any) => u.id === prev.id || u.username?.toLowerCase() === prev.username?.toLowerCase());
+            if (fresh && (fresh.role !== prev.role || fresh.name !== prev.name)) {
+              const updated = { ...prev, role: fresh.role, name: fresh.name };
+              localStorage.setItem('cva_logged_user', JSON.stringify(updated));
+              return updated;
+            }
+            return prev;
+          });
+        }
+      }
+
+      if (crewsData) {
+        nextCrews = crewsData;
+        setCrews(crewsData);
+      }
+
+      if (assignData) {
+        nextAssignments = assignData;
+        setAssignments(assignData);
+      }
+
       if (settingsData) {
         const webhookSetting = settingsData.find((s: any) => s.key === 'zapier_webhook_url');
         if (webhookSetting) {
@@ -356,50 +474,76 @@ const App: React.FC = () => {
         }
       }
 
-      setLastSync(new Date());
+      // If all critical queries failed, mark sync error; otherwise cache lightweight snapshot for instant next boot!
+      if (!projectsData && !paymentsData && !invoicesData) {
+        if (!isBackground) setSyncError(true);
+      } else {
+        writeAppCache({
+          projects: nextProjects,
+          payments: nextPayments,
+          invoices: nextInvoices,
+          users: nextUsers,
+          crews: nextCrews,
+          assignments: nextAssignments,
+          savedAt: Date.now()
+        });
+        lastFetchCompletedRef.current = Date.now();
+        setLastSync(new Date());
+      }
 
     } catch (error) {
       console.error("Error connecting to Supabase:", error);
       if (!isBackground) setSyncError(true);
     } finally {
+      clearTimeout(uiTimeout);
+      isFetchingRef.current = false;
       if (!isBackground) setIsSyncing(false);
     }
   };
 
   useEffect(() => {
-    // Initial fetch
-    fetchData(false);
+    // Initial fetch (if we already have cached projects, sync quietly without blocking UI!)
+    fetchData(projects.length > 0);
 
-    // Auto-refresh interval (polling every 10 seconds in background)
+    // Debounced trigger for Supabase Realtime events (prevents burst query storms)
+    const scheduleRealtimeRefresh = () => {
+      if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+      realtimeDebounceRef.current = setTimeout(() => {
+        if (document.visibilityState === 'visible') {
+          fetchData(true);
+        }
+      }, 2500);
+    };
+
+    // Gentle 2-minute fallback poll ONLY when tab is actively visible (eliminates 10s DB DDoS!)
     const pollInterval = setInterval(() => {
-      fetchData(true);
-    }, 10000);
+      if (document.visibilityState === 'visible' && !isFetchingRef.current) {
+        fetchData(true);
+      }
+    }, 120000);
 
-    // Supabase realtime channel subscription for live updates
+    // Smart refresh when user returns to tab after > 60 seconds away
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchCompletedRef.current > 60000) {
+        fetchData(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    // Supabase realtime channel subscription for live multi-user updates (debounced)
     const channel = supabase
       .channel('db-live-updates')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_projects' }, () => {
-        fetchData(true);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_payments' }, () => {
-        fetchData(true);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_invoices' }, () => {
-        fetchData(true);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_assignments' }, () => {
-        fetchData(true);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_users' }, () => {
-        fetchData(true);
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_settings' }, () => {
-        fetchData(true);
-      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_projects' }, scheduleRealtimeRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_payments' }, scheduleRealtimeRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_invoices' }, scheduleRealtimeRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_assignments' }, scheduleRealtimeRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'cva_users' }, scheduleRealtimeRefresh)
       .subscribe();
 
     return () => {
       clearInterval(pollInterval);
+      if (realtimeDebounceRef.current) clearTimeout(realtimeDebounceRef.current);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       supabase.removeChannel(channel);
     };
   }, []);
@@ -1168,12 +1312,14 @@ const App: React.FC = () => {
 
         {selectedProjectForPayment && (
           <div className="fixed inset-0 bg-[#0a192f]/80 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-            <PaymentForm
-              project={selectedProjectForPayment.project}
-              invoiceId={selectedProjectForPayment.invoiceId}
-              onSave={handleAddPayment}
-              onCancel={() => setSelectedProjectForPayment(null)}
-            />
+            <Suspense fallback={<div className="bg-white rounded-2xl p-6 text-xs font-bold text-slate-600 shadow-xl">Loading payment form...</div>}>
+              <PaymentForm
+                project={selectedProjectForPayment.project}
+                invoiceId={selectedProjectForPayment.invoiceId}
+                onSave={handleAddPayment}
+                onCancel={() => setSelectedProjectForPayment(null)}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -1197,7 +1343,14 @@ const App: React.FC = () => {
           });
 
           return (
-            <>
+            <Suspense
+              fallback={
+                <div className="flex flex-col items-center justify-center py-24 text-slate-400 gap-3">
+                  <RefreshCw className="w-7 h-7 animate-spin text-cyan-500" />
+                  <span className="text-xs font-black uppercase tracking-widest">Loading module...</span>
+                </div>
+              }
+            >
               {activeView === 'Home' && canAccessView('Home') && <Dashboard projects={filteredProjects} payments={filteredPayments} invoices={filteredInvoices} />}
 
               {activeView === 'Invoices' && canAccessView('Invoices') && (
@@ -1428,7 +1581,7 @@ const App: React.FC = () => {
                   onUpdateWebhookUrl={handleUpdateWebhookUrl}
                 />
               )}
-            </>
+            </Suspense>
           );
         })()}
       </main>

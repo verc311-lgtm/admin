@@ -875,7 +875,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
             reader.onload = (e) => {
                 const img = new Image();
                 img.onload = () => {
-                    const maxDim = 1280;
+                    const maxDim = 960;
                     let w = img.width;
                     let h = img.height;
                     if (w > maxDim || h > maxDim) {
@@ -901,7 +901,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
                         return;
                     }
                     ctx.drawImage(img, 0, 0, w, h);
-                    const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.85);
+                    const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.72);
                     resolve({
                         id: Math.random().toString(36).substring(2, 9),
                         dataUrl: compressedDataUrl,

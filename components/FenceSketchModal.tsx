@@ -620,7 +620,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         reader.onload = () => {
             const img = new Image();
             img.onload = () => {
-                const maxW = 1200;
+                const maxW = 960;
                 const scale = Math.min(1, maxW / img.width);
                 const canvas = document.createElement('canvas');
                 canvas.width = Math.round(img.width * scale);
@@ -628,7 +628,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 const ctx = canvas.getContext('2d');
                 if (ctx) {
                     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                    const compressed = canvas.toDataURL('image/jpeg', 0.68);
+                    const compressed = canvas.toDataURL('image/jpeg', 0.58);
                     setBgImage({ dataUrl: compressed, opacity: 0.42, scale: 1 });
                     setShowBgControls(true);
                 }
@@ -1114,18 +1114,21 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         }
     };
 
-    const exportCanvasToPng = async (): Promise<string> => {
+    const exportCanvasToPng = async (compactJpeg = false): Promise<string> => {
         return new Promise((resolve) => {
             const svgEl = svgRef.current;
             if (!svgEl) {
                 resolve('');
                 return;
             }
+            const outW = compactJpeg ? 900 : CANVAS_W;
+            const outH = compactJpeg ? Math.round((CANVAS_H / CANVAS_W) * 900) : CANVAS_H;
+
             const clone = svgEl.cloneNode(true) as SVGSVGElement;
             clone.querySelectorAll('[data-selection-ui="true"]').forEach(n => n.remove());
             clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-            clone.setAttribute('width', String(CANVAS_W));
-            clone.setAttribute('height', String(CANVAS_H));
+            clone.setAttribute('width', String(outW));
+            clone.setAttribute('height', String(outH));
             clone.style.transform = '';
 
             const svgStr = new XMLSerializer().serializeToString(clone);
@@ -1135,15 +1138,15 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             const img = new Image();
             img.onload = () => {
                 const canvas = document.createElement('canvas');
-                canvas.width = CANVAS_W;
-                canvas.height = CANVAS_H;
+                canvas.width = outW;
+                canvas.height = outH;
                 const ctx = canvas.getContext('2d');
                 if (ctx) {
                     ctx.fillStyle = '#ffffff';
-                    ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
-                    ctx.drawImage(img, 0, 0, CANVAS_W, CANVAS_H);
+                    ctx.fillRect(0, 0, outW, outH);
+                    ctx.drawImage(img, 0, 0, outW, outH);
                     URL.revokeObjectURL(url);
-                    resolve(canvas.toDataURL('image/png'));
+                    resolve(compactJpeg ? canvas.toDataURL('image/jpeg', 0.72) : canvas.toDataURL('image/png'));
                 } else {
                     URL.revokeObjectURL(url);
                     resolve('');
@@ -1165,7 +1168,8 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         setHoverPoint(null);
         setTimeout(async () => {
             try {
-                const pngUrl = await exportCanvasToPng();
+                // Save compact JPEG preview (~35 KB instead of ~600 KB PNG) so Supabase loads super fast!
+                const previewUrl = await exportCanvasToPng(true);
                 const payload: FenceSketchData = {
                     elements,
                     notes: sketchNotes,
@@ -1173,7 +1177,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     updatedAt: new Date().toISOString(),
                     summary: computeSketchSummary(elements)
                 };
-                await onSave(payload, pngUrl);
+                await onSave(payload, previewUrl);
             } catch (err) {
                 console.error('Error saving sketch:', err);
                 setSelectedId(prevSelected);

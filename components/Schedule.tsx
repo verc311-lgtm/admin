@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
 import { Project, Crew, Assignment, Division, getProjectDivision } from '../types';
 import {
     LayoutDashboard, KanbanSquare, FolderOpen, CalendarDays,
@@ -10,9 +10,12 @@ import {
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import FenceSketchModal, { FenceSketchData } from './FenceSketchModal';
-import QuoteGenerator, { LinkedProjectContext } from './QuoteGenerator';
+import type { FenceSketchData } from './FenceSketchModal';
+import type { LinkedProjectContext } from './QuoteGenerator';
 import { SavedProposalFull } from '../utils/savedProposals';
+
+const FenceSketchModal = lazy(() => import('./FenceSketchModal'));
+const QuoteGenerator = lazy(() => import('./QuoteGenerator'));
 
 interface ScheduleProps {
     projects: Project[];
@@ -3014,15 +3017,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                                     </div>
 
                                     {proposalEditorMode === 'ai' ? (
-                                        <QuoteGenerator
-                                            key={selectedProject.id}
-                                            embeddedMode={true}
-                                            activeDivision={getProjectDivision(selectedProject)}
-                                            linkedProject={linkedProjectForEstimator}
-                                            initialProposalId={activeAIProposalId || getPMData(selectedProject).proposal?.aiProposalId || null}
-                                            onProposalSaved={handleAIProposalSaved}
-                                            onConvertToContract={handleAIConvertToContract}
-                                        />
+                                        <Suspense fallback={<div className="p-8 text-center text-xs font-bold text-slate-400">Loading AI Estimator...</div>}>
+                                            <QuoteGenerator
+                                                key={selectedProject.id}
+                                                embeddedMode={true}
+                                                activeDivision={getProjectDivision(selectedProject)}
+                                                linkedProject={linkedProjectForEstimator}
+                                                initialProposalId={activeAIProposalId || getPMData(selectedProject).proposal?.aiProposalId || null}
+                                                onProposalSaved={handleAIProposalSaved}
+                                                onConvertToContract={handleAIConvertToContract}
+                                            />
+                                        </Suspense>
                                     ) : (
                                     /* Classic Quick Proposal Builder Form */
                                     <form onSubmit={handleSaveProposal} className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4">
@@ -4465,23 +4470,27 @@ const Schedule: React.FC<ScheduleProps> = ({
                 </div>
             )}
 
-            {/* ── FENCING SKETCH PAD MODAL (Strictly for Fencing Leads) ── */}
-            <FenceSketchModal
-                isOpen={sketchModalOpen}
-                onClose={() => setSketchModalOpen(false)}
-                onSave={handleSaveFenceSketch}
-                initialData={activeSketchInitialData}
-                clientName={
-                    sketchTargetMode === 'new_lead'
-                        ? newLeadForm.customerName
-                        : (selectedProject?.client || '')
-                }
-                projectAddress={
-                    sketchTargetMode === 'new_lead'
-                        ? newLeadForm.address
-                        : (selectedProject ? (getPMData(selectedProject).address || selectedProject.name) : '')
-                }
-            />
+            {/* ── FENCING SKETCH PAD MODAL (Lazy-loaded ONLY when opened!) ── */}
+            {sketchModalOpen && (
+                <Suspense fallback={null}>
+                    <FenceSketchModal
+                        isOpen={sketchModalOpen}
+                        onClose={() => setSketchModalOpen(false)}
+                        onSave={handleSaveFenceSketch}
+                        initialData={activeSketchInitialData}
+                        clientName={
+                            sketchTargetMode === 'new_lead'
+                                ? newLeadForm.customerName
+                                : (selectedProject?.client || '')
+                        }
+                        projectAddress={
+                            sketchTargetMode === 'new_lead'
+                                ? newLeadForm.address
+                                : (selectedProject ? (getPMData(selectedProject).address || selectedProject.name) : '')
+                        }
+                    />
+                </Suspense>
+            )}
         </div>
     );
 };
