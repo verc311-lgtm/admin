@@ -187,7 +187,7 @@ const TEXT_COLORS = [
     { name: 'Amber', value: '#b45309' }
 ];
 
-const QUICK_FOOTAGES = ['20', '30', '40', '50', '60', '75', '100'];
+const QUICK_FOOTAGES = ['8', '16', '24', '32', '40', '50', '75', '100'];
 
 const uid = () => Math.random().toString(36).substring(2, 10);
 
@@ -290,6 +290,10 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     const [ratesSaveMsg, setRatesSaveMsg] = useState<string | null>(null);
 
     // Precision & Apple Pencil Controls
+    // Real Architectural Scale: 'standard' = 10 px/ft (1 Grid = 2 FT, Major = 10 FT -> 8ft = 80px clearly visible!)
+    // 'large' = 5 px/ft (1 Grid = 4 FT, Major = 20 FT for extra-large 200+ ft lots)
+    const [scaleMode, setScaleMode] = useState<'standard' | 'large'>('standard');
+    const pxPerFt = scaleMode === 'standard' ? 10 : 5;
     const [snapToGrid, setSnapToGrid] = useState(true);
     const [orthoSnap, setOrthoSnap] = useState(true);
     const [chainDraw, setChainDraw] = useState(false);
@@ -717,6 +721,11 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             return;
         }
 
+        // Auto-close any open element inspector the moment the user starts drawing again (no need to press Done!)
+        if (selectedId) {
+            setSelectedId(null);
+        }
+
         if (activeTool === 'fence') {
             const useChain = chainDraw && lastChainPoint && Math.hypot(snapped.x - lastChainPoint.x, snapped.y - lastChainPoint.y) > 25;
             const startPt = useChain ? lastChainPoint! : { x: snapped.x, y: snapped.y };
@@ -735,7 +744,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 style: activeWorkMode === 'demo' ? 'demo' : activeMaterial,
                 workMode: activeWorkMode,
                 heightFt: activeHeight,
-                lengthFt: distPx > 12 ? String(Math.max(1, Math.round(distPx / 4))) : '',
+                lengthFt: distPx >= pxPerFt ? String(Math.max(1, Math.round(distPx / pxPerFt))) : '',
                 label: ''
             };
             setDraftElement(newFence);
@@ -795,8 +804,6 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 flip: false
             };
             pushHistory([...elements, newGate]);
-            setSelectedId(newGate.id);
-            setActiveTool('select');
             return;
         }
 
@@ -813,7 +820,6 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 label: preset.defaultLabel
             };
             pushHistory([...elements, newStamp]);
-            setSelectedId(newStamp.id);
             return;
         }
 
@@ -916,12 +922,12 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             }
 
             const distPx = Math.hypot(finalX - draftElement.x1, finalY - draftElement.y1);
-            const estFt = Math.max(1, Math.round(distPx / 4));
+            const estFt = Math.max(1, Math.round(distPx / pxPerFt));
             setDraftElement({
                 ...draftElement,
                 x2: finalX,
                 y2: finalY,
-                lengthFt: distPx > 12 ? String(estFt) : ''
+                lengthFt: distPx >= pxPerFt ? String(estFt) : ''
             });
             return;
         }
@@ -985,9 +991,13 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
 
             updateElement(dragState.elementId, (el) => {
                 if (el.kind !== 'fence') return el;
-                return dragState.mode === 'endpoint1'
-                    ? { ...el, x1: nx, y1: ny }
-                    : { ...el, x2: nx, y2: ny };
+                const nextX1 = dragState.mode === 'endpoint1' ? nx : el.x1;
+                const nextY1 = dragState.mode === 'endpoint1' ? ny : el.y1;
+                const nextX2 = dragState.mode === 'endpoint2' ? nx : el.x2;
+                const nextY2 = dragState.mode === 'endpoint2' ? ny : el.y2;
+                const newDist = Math.hypot(nextX2 - nextX1, nextY2 - nextY1);
+                const newFt = String(Math.max(1, Math.round(newDist / pxPerFt)));
+                return { ...el, x1: nextX1, y1: nextY1, x2: nextX2, y2: nextY2, lengthFt: newFt };
             }, false);
             return;
         }
@@ -1030,9 +1040,9 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
 
         if (dragState.mode === 'draw_fence' && draftElement && draftElement.kind === 'fence') {
             const dist = Math.hypot(draftElement.x2 - draftElement.x1, draftElement.y2 - draftElement.y1);
-            if (dist >= 14) {
+            if (dist >= 12) {
                 pushHistory([...elements, draftElement]);
-                setSelectedId(draftElement.id);
+                // Keep drawing continuous & automatic — do NOT lock into Done/Selected mode!
                 if (chainDraw) {
                     setLastChainPoint({ x: draftElement.x2, y: draftElement.y2 });
                 } else {
@@ -1057,7 +1067,6 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 };
             }
             pushHistory([...elements, finalBox]);
-            setSelectedId(finalBox.id);
             setDraftElement(null);
             setDragState(null);
             return;
@@ -1066,7 +1075,6 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         if (dragState.mode === 'draw_freehand' && draftElement && draftElement.kind === 'freehand') {
             if (draftElement.points.length > 2) {
                 pushHistory([...elements, draftElement]);
-                setSelectedId(draftElement.id);
             }
             setDraftElement(null);
             setDragState(null);
@@ -1552,7 +1560,10 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 ? '#9333ea'
                 : matCfg.color;
 
-        const postCount = Math.max(2, Math.floor(lenPx / 44) + 1);
+        // Real-scale architectural post spacing (8ft bays for wood/vinyl, 6ft aluminum, 10ft chain link)
+        const bayFt = matKey === 'aluminum' ? 6 : matKey === 'chainlink' ? 10 : 8;
+        const postSpacingPx = Math.max(36, bayFt * pxPerFt);
+        const postCount = Math.max(2, Math.round(lenPx / postSpacingPx) + 1);
         const posts: { x: number; y: number }[] = [];
         for (let i = 0; i < postCount; i++) {
             const t = postCount === 1 ? 0 : i / (postCount - 1);
@@ -1567,7 +1578,20 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 ? `${hTag} DEMO+${matCfg.short.toUpperCase()}`
                 : `${hTag} ${matCfg.short}`;
         const badgeText = [lenStr, el.label || (lenStr ? modeTag : '')].filter(Boolean).join(' ');
-        const badgeW = Math.max(64, badgeText.length * 6.8 + 18);
+        const badgeW = Math.max(54, badgeText.length * 6.3 + 16);
+        const badgeH = 20;
+
+        // Offset measurement pill ABOVE / OUTSIDE the fence line so it NEVER covers the line or posts!
+        let outNx = nx;
+        let outNy = ny;
+        if (Math.abs(outNy) > 0.08) {
+            if (outNy > 0) { outNx = -outNx; outNy = -outNy; } // Always place ABOVE horizontal/sloped lines
+        } else {
+            if (outNx > 0) { outNx = -outNx; outNy = -outNy; } // Always place cleanly to LEFT of vertical lines
+        }
+        const labelClearance = Math.abs(outNx) * (badgeW / 2) + Math.abs(outNy) * (badgeH / 2) + 10;
+        const labelX = Math.max(badgeW / 2 + 14, Math.min(CANVAS_W - badgeW / 2 - 14, midX + outNx * labelClearance));
+        const labelY = Math.max(badgeH / 2 + 14, Math.min(CANVAS_H - badgeH / 2 - 14, midY + outNy * labelClearance));
 
         return (
             <g
@@ -1646,38 +1670,53 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     );
                 })}
 
-                {/* Centered Measurement Pill — Tappable in ANY mode to select & edit right in place! */}
-                {badgeText && lenPx > 24 && (
-                    <g
-                        transform={`translate(${midX}, ${midY})`}
-                        onPointerDown={(e) => {
-                            if (isDraft || presentationMode) return;
-                            e.stopPropagation();
-                            setSelectedId(el.id);
-                            if (activeTool === 'select') startElementDrag(e, el, 'move');
-                        }}
-                        style={{ cursor: presentationMode ? 'default' : 'pointer' }}
-                    >
-                        <rect
-                            x={-badgeW / 2} y={-12.5} width={badgeW} height={25} rx={8}
-                            fill={mode === 'demo_and_build' ? '#faf5ff' : mode === 'demo' ? '#fef2f2' : '#ffffff'}
-                            stroke={primaryColor} strokeWidth={isSelected ? 2.4 : 1.6}
+                {/* Floating Measurement Label ABOVE / OUTSIDE the Fence Line — Never obscures the fence or posts! */}
+                {badgeText && lenPx >= 14 && (
+                    <g>
+                        {/* Subtle leader tick connecting line midpoint to floating label */}
+                        <line
+                            x1={midX + outNx * 4}
+                            y1={midY + outNy * 4}
+                            x2={labelX - outNx * (badgeW / 2)}
+                            y2={labelY - outNy * (badgeH / 2)}
+                            stroke={primaryColor}
+                            strokeWidth={1}
+                            strokeOpacity={0.45}
+                            strokeDasharray="2 2"
+                            pointerEvents="none"
                         />
-                        <text
-                            x={0} y={4} textAnchor="middle"
-                            fontSize={11} fontWeight="800"
-                            fontFamily="system-ui, -apple-system, sans-serif" fill={primaryColor}
+                        <g
+                            transform={`translate(${labelX}, ${labelY})`}
+                            onPointerDown={(e) => {
+                                if (isDraft || presentationMode) return;
+                                e.stopPropagation();
+                                setSelectedId(el.id);
+                                if (activeTool === 'select') startElementDrag(e, el, 'move');
+                            }}
+                            style={{ cursor: presentationMode ? 'default' : 'pointer' }}
                         >
-                            {badgeText}
-                        </text>
+                            <rect
+                                x={-badgeW / 2} y={-badgeH / 2} width={badgeW} height={badgeH} rx={6}
+                                fill={mode === 'demo_and_build' ? '#faf5ff' : mode === 'demo' ? '#fef2f2' : '#ffffff'}
+                                fillOpacity={0.96}
+                                stroke={primaryColor} strokeWidth={isSelected ? 2.2 : 1.35}
+                            />
+                            <text
+                                x={0} y={3.5} textAnchor="middle"
+                                fontSize={10} fontWeight="800"
+                                fontFamily="system-ui, -apple-system, sans-serif" fill={primaryColor}
+                            >
+                                {badgeText}
+                            </text>
+                        </g>
                     </g>
                 )}
 
-                {/* Live Floating Precision HUD while drawing */}
-                {isDraft && lenPx > 20 && (
-                    <g data-selection-ui="true" transform={`translate(${el.x2 + 16}, ${el.y2 - 18})`}>
-                        <rect x={-2} y={-14} width={86} height={22} rx={7} fill="#0f172a" fillOpacity={0.94} />
-                        <text x={41} y={0.5} textAnchor="middle" fontSize={10.5} fontWeight="800" fill="#34d399" fontFamily="system-ui, sans-serif">
+                {/* Live Floating Precision HUD while drawing (kept clear above cursor) */}
+                {isDraft && lenPx >= 12 && (
+                    <g data-selection-ui="true" transform={`translate(${Math.min(CANVAS_W - 100, el.x2 + 14)}, ${Math.max(24, el.y2 - 22)})`}>
+                        <rect x={-2} y={-14} width={92} height={22} rx={7} fill="#0f172a" fillOpacity={0.94} />
+                        <text x={44} y={0.5} textAnchor="middle" fontSize={10.5} fontWeight="800" fill="#34d399" fontFamily="system-ui, sans-serif">
                             {el.lengthFt || 0}' • {angleDeg}°
                         </text>
                     </g>
@@ -2724,9 +2763,11 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
 
                             {/* Scale Legend */}
                             <g transform={`translate(24, ${CANVAS_H - 22})`} pointerEvents="none" opacity={0.9}>
-                                <rect x={0} y={-15} width={235} height={22} rx={6} fill="#ffffff" fillOpacity={0.93} stroke="#e2e8f0" />
+                                <rect x={0} y={-15} width={295} height={22} rx={6} fill="#ffffff" fillOpacity={0.93} stroke="#e2e8f0" />
                                 <text x={10} y={-1} fontSize={9.5} fontWeight="800" fill="#475569" fontFamily="system-ui, sans-serif">
-                                    COASTAL VA FENCING • 1 Grid ≈ 5 FT
+                                    {scaleMode === 'standard'
+                                        ? 'COASTAL VA FENCING • 1 Grid = 2 FT (Square = 10 FT)'
+                                        : 'COASTAL VA FENCING • 1 Grid = 4 FT (Square = 20 FT)'}
                                 </text>
                             </g>
 
@@ -2910,6 +2951,17 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                         >
                             <Link2 className="w-3.5 h-3.5" />
                             <span className="hidden sm:inline">Chain</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setScaleMode(s => s === 'standard' ? 'large' : 'standard')}
+                            className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
+                                scaleMode === 'standard' ? 'bg-teal-500/25 text-teal-300 border border-teal-400/40' : 'bg-amber-500/25 text-amber-300 border border-amber-400/40'
+                            }`}
+                            title="Toggle Drawing Scale: 10ft/square (Standard Residential) or 20ft/square (Large Lot)"
+                        >
+                            <Ruler className="w-3.5 h-3.5" />
+                            <span>{scaleMode === 'standard' ? '1:10\'' : '1:20\''}</span>
                         </button>
 
                         <div className="w-px h-5 bg-slate-700 mx-0.5" />
