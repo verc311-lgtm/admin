@@ -68,7 +68,7 @@ const writeLocalIndex = (list: SavedProposalSummary[]) => {
     } catch {}
 };
 
-const readLocalItem = (id: string): SavedProposalFull | null => {
+export const readLocalProposalById = (id: string): SavedProposalFull | null => {
     try {
         const raw = localStorage.getItem(`${ITEM_KEY_PREFIX}${id}`);
         if (!raw) return null;
@@ -77,6 +77,8 @@ const readLocalItem = (id: string): SavedProposalFull | null => {
         return null;
     }
 };
+
+const readLocalItem = readLocalProposalById;
 
 const writeLocalItem = (item: SavedProposalFull) => {
     try {

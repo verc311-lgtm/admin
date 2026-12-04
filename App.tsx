@@ -1472,7 +1472,12 @@ const App: React.FC = () => {
                         status: saved.docType === 'contract' ? 'Accepted' : (pm.proposal?.status || 'Sent'),
                         aiProposalId: saved.id,
                         docType: saved.docType,
-                        division: saved.division
+                        division: saved.division,
+                        sections: Array.isArray(saved.sections) ? saved.sections : [],
+                        otherWorkCost: saved.otherWorkCost || '',
+                        otherWorkDescription: saved.otherWorkDescription || '',
+                        showProjectSummary: saved.showProjectSummary !== false,
+                        manualMode: Boolean(saved.manualMode)
                       };
                       pm.checklist = { ...pm.checklist, createProposal: true };
                       const currStage = proj.pipelineStage || 'NEW LEAD';
@@ -1500,7 +1505,12 @@ const App: React.FC = () => {
                         approvedAmount: saved.totalPrice,
                         aiProposalId: saved.id,
                         docType: 'contract',
-                        division: saved.division
+                        division: saved.division,
+                        sections: Array.isArray(saved.sections) ? saved.sections : [],
+                        otherWorkCost: saved.otherWorkCost || '',
+                        otherWorkDescription: saved.otherWorkDescription || '',
+                        showProjectSummary: saved.showProjectSummary !== false,
+                        manualMode: Boolean(saved.manualMode)
                       };
                       pm.contract = {
                         ...pm.contract,

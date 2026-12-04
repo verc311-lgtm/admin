@@ -155,6 +155,11 @@ interface ProjectPMData {
         aiProposalId?: string;
         docType?: 'proposal' | 'contract';
         division?: 'marine' | 'fencing';
+        sections?: any[];
+        otherWorkCost?: string;
+        otherWorkDescription?: string;
+        showProjectSummary?: boolean;
+        manualMode?: boolean;
     };
 
     contract?: {
@@ -260,6 +265,17 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [projectDetailTab, setProjectDetailTab] = useState<'Overview' | 'Site Visit' | 'Proposal' | 'Contract' | 'Files' | 'Schedule' | 'Daily Logs' | 'Change Orders' | 'Invoices'>('Overview');
     const [proposalEditorMode, setProposalEditorMode] = useState<'ai' | 'classic'>('ai');
     const [activeAIProposalId, setActiveAIProposalId] = useState<string | null>(null);
+    const [proposalOpenNonce, setProposalOpenNonce] = useState<number>(0);
+    const [reviewProposalModal, setReviewProposalModal] = useState<{
+        proposalNumber: string;
+        title: string;
+        scope: string;
+        price: number;
+        docType: 'proposal' | 'contract';
+        division: 'marine' | 'fencing';
+        sections: any[];
+        aiProposalId?: string;
+    } | null>(null);
 
     const linkedProjectForEstimator = useMemo<LinkedProjectContext | null>(() => {
         if (!selectedProject) return null;
@@ -277,6 +293,37 @@ const Schedule: React.FC<ScheduleProps> = ({
             division: getProjectDivision(selectedProject)
         };
     }, [selectedProject?.id, selectedProject?.client, selectedProject?.name, selectedProject?.pm_data]);
+
+    const fallbackProposalForEstimator = useMemo<Partial<SavedProposalFull> | null>(() => {
+        if (!selectedProject) return null;
+        let pm: ProjectPMData = {};
+        try {
+            pm = selectedProject.pm_data
+                ? (typeof selectedProject.pm_data === 'string' ? JSON.parse(selectedProject.pm_data) : selectedProject.pm_data)
+                : {};
+        } catch {}
+        const p = pm.proposal;
+        if (!p || (!p.number && !p.scope && !p.price && !(p.sections && p.sections.length > 0))) return null;
+        return {
+            id: p.aiProposalId || pm.contract?.aiProposalId || undefined,
+            proposalNumber: pm.contract?.number || p.number || '',
+            projectId: selectedProject.id,
+            clientName: selectedProject.client || '',
+            clientAddress: pm.address || selectedProject.name || '',
+            projectTitle: p.title || '',
+            division: p.division || getProjectDivision(selectedProject),
+            docType: p.docType || (pm.contract?.aiProposalId ? 'contract' : 'proposal'),
+            status: (p.docType === 'contract' || pm.contract?.aiProposalId) ? 'Contract' : (p.status === 'Accepted' ? 'Accepted' : 'Draft'),
+            totalPrice: Number(p.price || pm.contract?.amount || selectedProject.totalAmount) || 0,
+            aiEstimatedTotal: Number(p.price || pm.contract?.amount || selectedProject.totalAmount) || 0,
+            scopeOfWork: p.scope || '',
+            sections: Array.isArray(p.sections) ? p.sections : [],
+            otherWorkCost: p.otherWorkCost || '',
+            otherWorkDescription: p.otherWorkDescription || '',
+            showProjectSummary: p.showProjectSummary !== false,
+            manualMode: Boolean(p.manualMode)
+        };
+    }, [selectedProject?.id, selectedProject?.client, selectedProject?.name, selectedProject?.totalAmount, selectedProject?.pm_data]);
 
     // Click outside listener for global search dropdown
     useEffect(() => {
@@ -1147,7 +1194,12 @@ const Schedule: React.FC<ScheduleProps> = ({
             status: saved.docType === 'contract' ? 'Accepted' : (pm.proposal?.status || 'Sent'),
             aiProposalId: saved.id,
             docType: saved.docType,
-            division: saved.division
+            division: saved.division,
+            sections: Array.isArray(saved.sections) ? saved.sections : [],
+            otherWorkCost: saved.otherWorkCost || '',
+            otherWorkDescription: saved.otherWorkDescription || '',
+            showProjectSummary: saved.showProjectSummary !== false,
+            manualMode: Boolean(saved.manualMode)
         };
         pm.checklist = {
             ...pm.checklist,
@@ -1200,7 +1252,12 @@ const Schedule: React.FC<ScheduleProps> = ({
             approvedAmount: saved.totalPrice,
             aiProposalId: saved.id,
             docType: 'contract',
-            division: saved.division
+            division: saved.division,
+            sections: Array.isArray(saved.sections) ? saved.sections : [],
+            otherWorkCost: saved.otherWorkCost || '',
+            otherWorkDescription: saved.otherWorkDescription || '',
+            showProjectSummary: saved.showProjectSummary !== false,
+            manualMode: Boolean(saved.manualMode)
         };
         pm.contract = {
             ...pm.contract,
@@ -3024,6 +3081,8 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 activeDivision={getProjectDivision(selectedProject)}
                                                 linkedProject={linkedProjectForEstimator}
                                                 initialProposalId={activeAIProposalId || getPMData(selectedProject).proposal?.aiProposalId || null}
+                                                fallbackProposal={fallbackProposalForEstimator}
+                                                openRequestNonce={proposalOpenNonce}
                                                 onProposalSaved={handleAIProposalSaved}
                                                 onConvertToContract={handleAIConvertToContract}
                                             />
@@ -3226,18 +3285,40 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                         </span>
                                                     </p>
                                                 </div>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        if (linkedId) setActiveAIProposalId(linkedId);
-                                                        setProposalEditorMode('ai');
-                                                        setProjectDetailTab('Proposal');
-                                                    }}
-                                                    className="bg-[#0a192f] hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
-                                                >
-                                                    <FileText className="w-4 h-4 text-emerald-400" />
-                                                    {isConverted ? 'Open / Export Contract PDF' : 'Open Proposal & Convert to Contract'}
-                                                </button>
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setReviewProposalModal({
+                                                                proposalNumber: pm.contract?.number || pm.proposal?.number || 'PROPOSAL',
+                                                                title: pm.proposal?.title || selectedProject.name || 'Proposal',
+                                                                scope: pm.proposal?.scope || '',
+                                                                price: Number(pm.contract?.amount || pm.proposal?.price || selectedProject.totalAmount) || 0,
+                                                                docType: isConverted ? 'contract' : 'proposal',
+                                                                division: pm.proposal?.division || getProjectDivision(selectedProject),
+                                                                sections: Array.isArray(pm.proposal?.sections) ? pm.proposal.sections : [],
+                                                                aiProposalId: linkedId
+                                                            });
+                                                        }}
+                                                        className="bg-white hover:bg-slate-50 text-[#0a192f] border border-slate-300 px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all active:scale-95"
+                                                    >
+                                                        <Eye className="w-4 h-4 text-cyan-600" />
+                                                        Review Proposal
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            if (linkedId) setActiveAIProposalId(linkedId);
+                                                            setProposalEditorMode('ai');
+                                                            setProposalOpenNonce(n => n + 1);
+                                                            setProjectDetailTab('Proposal');
+                                                        }}
+                                                        className="bg-[#0a192f] hover:bg-slate-800 text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow transition-all active:scale-95"
+                                                    >
+                                                        <Edit3 className="w-4 h-4 text-emerald-400" />
+                                                        {isConverted ? 'Open / Edit Contract' : 'Open / Edit Proposal'}
+                                                    </button>
+                                                </div>
                                             </div>
                                         );
                                     })()}
@@ -4466,6 +4547,121 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 </button>
                             </div>
                         </form>
+                    </div>
+                </div>
+            )}
+
+            {/* ── PROPOSAL QUICK REVIEW MODAL (Review created proposal & jump to Edit anytime!) ── */}
+            {reviewProposalModal && selectedProject && (
+                <div
+                    className="fixed inset-0 bg-slate-950/75 backdrop-blur-sm z-[80] flex items-center justify-center p-3 md:p-6"
+                    onClick={() => setReviewProposalModal(null)}
+                >
+                    <div
+                        className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+                        onClick={e => e.stopPropagation()}
+                    >
+                        <div className="bg-[#0a192f] text-white px-6 py-4 flex items-center justify-between border-b-2 border-cyan-500">
+                            <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                                        reviewProposalModal.docType === 'contract'
+                                            ? 'bg-emerald-500 text-slate-950'
+                                            : 'bg-cyan-500 text-slate-950'
+                                    }`}>
+                                        {reviewProposalModal.docType === 'contract' ? 'Contract' : 'Proposal'}
+                                    </span>
+                                    <span className="font-mono font-black text-sm text-cyan-300">
+                                        {reviewProposalModal.proposalNumber}
+                                    </span>
+                                    <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-white/10 text-slate-200">
+                                        {reviewProposalModal.division === 'fencing' ? 'Coastal VA Fencing' : 'Coastal VA Marine'}
+                                    </span>
+                                </div>
+                                <h4 className="font-black text-base mt-1">{selectedProject.client} — {reviewProposalModal.title}</h4>
+                                <p className="text-xs text-slate-400">{getPMData(selectedProject).address || selectedProject.name}</p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setReviewProposalModal(null)}
+                                className="p-2 rounded-xl hover:bg-white/10 text-slate-400 hover:text-white"
+                            >
+                                <X className="w-5 h-5" />
+                            </button>
+                        </div>
+
+                        <div className="p-5 overflow-y-auto flex-1 space-y-5 bg-slate-50/50">
+                            {/* Total Price Summary */}
+                            <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+                                <div>
+                                    <span className="text-[10px] font-black uppercase text-slate-400 block">Total Proposal Amount</span>
+                                    <span className="text-2xl font-black text-[#0a192f] tabular-nums">
+                                        ${reviewProposalModal.price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    </span>
+                                </div>
+                                <span className="text-xs font-bold text-slate-500">
+                                    {reviewProposalModal.sections.length > 0
+                                        ? `${reviewProposalModal.sections.length} itemized section(s)`
+                                        : 'Saved in Project Record'}
+                                </span>
+                            </div>
+
+                            {/* Itemized Sections (when present) */}
+                            {reviewProposalModal.sections.length > 0 && (
+                                <div className="space-y-2">
+                                    <h5 className="text-[11px] font-black uppercase tracking-wider text-slate-500">Itemized Sections</h5>
+                                    <div className="space-y-2">
+                                        {reviewProposalModal.sections.map((s: any, idx: number) => (
+                                            <div key={s.id || idx} className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+                                                <div>
+                                                    <p className="text-xs font-black text-slate-800">#{idx + 1} — {s.type}</p>
+                                                    <p className="text-[11px] text-slate-500">
+                                                        {s.dimensions ? `Qty / Dim: ${s.dimensions}` : ''}{s.description ? ` • ${s.description}` : ''}
+                                                    </p>
+                                                </div>
+                                                <span className="font-mono font-black text-sm text-emerald-700">
+                                                    ${(Number(s.price) || 0).toLocaleString()}
+                                                </span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Full Scope of Work */}
+                            <div className="space-y-2">
+                                <h5 className="text-[11px] font-black uppercase tracking-wider text-slate-500">Scope of Work & Terms</h5>
+                                <div className="bg-white border border-slate-200 rounded-2xl p-4 text-xs text-slate-700 font-mono whitespace-pre-wrap leading-relaxed max-h-80 overflow-y-auto shadow-inner">
+                                    {reviewProposalModal.scope?.trim()
+                                        ? reviewProposalModal.scope
+                                        : 'No written scope text saved yet. Click "Edit Proposal" below to open in AI Estimator and review/edit sections or generate the scope.'}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="px-5 py-3.5 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setReviewProposalModal(null)}
+                                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold"
+                            >
+                                Close
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    const targetId = reviewProposalModal.aiProposalId;
+                                    setReviewProposalModal(null);
+                                    if (targetId) setActiveAIProposalId(targetId);
+                                    setProposalEditorMode('ai');
+                                    setProposalOpenNonce(n => n + 1);
+                                    setProjectDetailTab('Proposal');
+                                }}
+                                className="px-5 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md"
+                            >
+                                <Edit3 className="w-4 h-4" /> Edit Proposal / Convert to Contract / Export PDF
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}

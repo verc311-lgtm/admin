@@ -10,6 +10,7 @@ import {
     SavedProposalStatus,
     listSavedProposals,
     loadSavedProposalById,
+    readLocalProposalById,
     saveProposalRecord,
     deleteProposalRecord,
     generateProposalNumber
@@ -51,6 +52,8 @@ interface QuoteGeneratorProps {
     linkedProject?: LinkedProjectContext | null;
     allProjects?: Project[];
     initialProposalId?: string | null;
+    fallbackProposal?: Partial<SavedProposalFull> | null;
+    openRequestNonce?: number;
     onProposalSaved?: (saved: SavedProposalFull) => Promise<void> | void;
     onConvertToContract?: (saved: SavedProposalFull) => Promise<void> | void;
 }
@@ -73,6 +76,8 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     linkedProject = null,
     allProjects = [],
     initialProposalId = null,
+    fallbackProposal = null,
+    openRequestNonce = 0,
     onProposalSaved,
     onConvertToContract
 }) => {
@@ -311,32 +316,90 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         setErrorMsg('');
     };
 
-    // Load saved proposals index on mount and hydrate linked project if applicable
+    // Load saved proposals index on mount and hydrate linked project INSTANTLY (local/fallback first, then cloud sync)
     useEffect(() => {
-        const key = `${linkedProject?.id || 'standalone'}__${initialProposalId || ''}`;
+        const key = `${linkedProject?.id || 'standalone'}__${initialProposalId || ''}__${openRequestNonce}`;
         let cancelled = false;
 
+        const buildFallbackFull = (): SavedProposalFull | null => {
+            if (!fallbackProposal) return null;
+            const hasContent = Boolean(
+                fallbackProposal.proposalNumber ||
+                (fallbackProposal.scopeOfWork && fallbackProposal.scopeOfWork.trim().length > 0) ||
+                (fallbackProposal.totalPrice && fallbackProposal.totalPrice > 0) ||
+                (Array.isArray(fallbackProposal.sections) && fallbackProposal.sections.length > 0)
+            );
+            if (!hasContent) return null;
+            const now = new Date().toISOString();
+            return {
+                id: fallbackProposal.id || initialProposalId || `prop_${linkedProject?.id || Date.now()}`,
+                proposalNumber: fallbackProposal.proposalNumber || 'PROP-DRAFT',
+                projectId: fallbackProposal.projectId || linkedProject?.id,
+                clientName: fallbackProposal.clientName || linkedProject?.clientName || '',
+                clientAddress: fallbackProposal.clientAddress || linkedProject?.address || '',
+                projectTitle: fallbackProposal.projectTitle || '',
+                division: fallbackProposal.division || linkedProject?.division || 'marine',
+                docType: fallbackProposal.docType || 'proposal',
+                status: fallbackProposal.status || (fallbackProposal.docType === 'contract' ? 'Contract' : 'Draft'),
+                totalPrice: Number(fallbackProposal.totalPrice || fallbackProposal.aiEstimatedTotal) || 0,
+                sectionsCount: Array.isArray(fallbackProposal.sections) ? fallbackProposal.sections.length : 0,
+                createdAt: fallbackProposal.createdAt || now,
+                updatedAt: fallbackProposal.updatedAt || now,
+                sections: Array.isArray(fallbackProposal.sections) ? fallbackProposal.sections : [],
+                scopeOfWork: fallbackProposal.scopeOfWork || '',
+                aiEstimatedTotal: Number(fallbackProposal.aiEstimatedTotal || fallbackProposal.totalPrice) || 0,
+                otherWorkCost: fallbackProposal.otherWorkCost || '',
+                otherWorkDescription: fallbackProposal.otherWorkDescription || '',
+                showProjectSummary: fallbackProposal.showProjectSummary !== false,
+                manualMode: Boolean(fallbackProposal.manualMode),
+                attachedPhotos: Array.isArray(fallbackProposal.attachedPhotos) ? fallbackProposal.attachedPhotos : []
+            };
+        };
+
         const hydrate = async () => {
+            const shouldHydrateForm = hydratedProjectKeyRef.current !== key;
+            hydratedProjectKeyRef.current = key;
+
+            let hydratedSomething = false;
+
+            // STEP 1 (0 ms INSTANT): Hydrate immediately from local cache or project pm_data fallback
+            // so clicking "Open Proposal" ALWAYS opens the created proposal instantly, even if cloud is slow!
+            if (shouldHydrateForm) {
+                if (linkedProject?.id) {
+                    setSelectedProjectId(linkedProject.id);
+                    setSavedFilter('project');
+                }
+                const localHit = initialProposalId ? readLocalProposalById(initialProposalId) : null;
+                if (localHit) {
+                    applyLoadedProposal(localHit);
+                    hydratedSomething = true;
+                } else {
+                    const fb = buildFallbackFull();
+                    if (fb) {
+                        applyLoadedProposal(fb);
+                        hydratedSomething = true;
+                    }
+                }
+            }
+
+            // STEP 2 (PARALLEL CLOUD SYNC): Fetch index & full cloud record in parallel
             setIsLoadingSaved(true);
-            const allList = await listSavedProposals();
+            const [allList, cloudById] = await Promise.all([
+                listSavedProposals(),
+                shouldHydrateForm && initialProposalId ? loadSavedProposalById(initialProposalId) : Promise.resolve(null)
+            ]);
             if (cancelled) return;
             setSavedProposals(allList);
             setIsLoadingSaved(false);
 
-            if (hydratedProjectKeyRef.current === key) return;
-            hydratedProjectKeyRef.current = key;
+            if (!shouldHydrateForm) return;
 
-            if (initialProposalId) {
-                const loaded = await loadSavedProposalById(initialProposalId);
-                if (!cancelled && loaded) {
-                    applyLoadedProposal(loaded);
-                    return;
-                }
+            if (cloudById) {
+                applyLoadedProposal(cloudById);
+                return;
             }
 
             if (linkedProject?.id) {
-                setSelectedProjectId(linkedProject.id);
-                setSavedFilter('project');
                 const projectQuotes = allList.filter(p => p.projectId === linkedProject.id);
                 if (projectQuotes.length > 0) {
                     const latest = await loadSavedProposalById(projectQuotes[0].id);
@@ -345,29 +408,31 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
                         return;
                     }
                 }
-                // Fresh Lead with no saved AI proposal yet -> pre-fill project info cleanly
-                setActiveProposalId(null);
-                setActiveProposalNumber('');
-                setActiveProposalStatus('Draft');
-                setActiveProposalCreatedAt('');
-                setClientName(linkedProject.clientName || '');
-                setClientAddress(linkedProject.address || '');
-                setSelectedDivision(linkedProject.division || 'marine');
-                setCurrentType(mapProjectTypeToEstimatorType(linkedProject.projectType, linkedProject.division));
-                setDocType('proposal');
-                setSections([]);
-                setScopeOfWork('');
-                setAiEstimatedTotal(0);
-                setOtherWorkCost('');
-                setOtherWorkDescription('');
-                setAttachedPhotos([]);
-                setProjectTitle('');
+                // Only reset to blank if we found NO saved proposal in local cache, project fallback, OR cloud!
+                if (!hydratedSomething) {
+                    setActiveProposalId(null);
+                    setActiveProposalNumber('');
+                    setActiveProposalStatus('Draft');
+                    setActiveProposalCreatedAt('');
+                    setClientName(linkedProject.clientName || '');
+                    setClientAddress(linkedProject.address || '');
+                    setSelectedDivision(linkedProject.division || 'marine');
+                    setCurrentType(mapProjectTypeToEstimatorType(linkedProject.projectType, linkedProject.division));
+                    setDocType('proposal');
+                    setSections([]);
+                    setScopeOfWork('');
+                    setAiEstimatedTotal(0);
+                    setOtherWorkCost('');
+                    setOtherWorkDescription('');
+                    setAttachedPhotos([]);
+                    setProjectTitle('');
+                }
             }
         };
 
         hydrate();
         return () => { cancelled = true; };
-    }, [linkedProject?.id, initialProposalId]);
+    }, [linkedProject?.id, initialProposalId, openRequestNonce]);
 
     const handleLoadSavedProposal = async (id: string) => {
         setIsLoadingSaved(true);
