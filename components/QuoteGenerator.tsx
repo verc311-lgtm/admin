@@ -160,6 +160,9 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     const [otherWorkDescription, setOtherWorkDescription] = useState('');
 
     const [isGenerating, setIsGenerating] = useState(false);
+    const [isPolishing, setIsPolishing] = useState(false);
+    const [aiTone, setAiTone] = useState<'executive' | 'engineering' | 'concise'>('executive');
+    const [aiSpecialNotes, setAiSpecialNotes] = useState('');
     const [scopeOfWork, setScopeOfWork] = useState('');
     const [aiEstimatedTotal, setAiEstimatedTotal] = useState<number>(0);
     const [errorMsg, setErrorMsg] = useState('');
@@ -1114,28 +1117,37 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
             let projectDesc = "";
             activeSections.forEach((s, idx) => {
                 const items = getItemsForType(s.type).filter(i => s.selectedItems.includes(i.id)).map(i => i.label);
-                projectDesc += `\n--- OPTION ${idx + 1}: ${s.type.toUpperCase()} ---\n`;
-                projectDesc += `Work / Option Type: ${s.type}\n`;
-                projectDesc += `Dimensions / Qty: ${s.dimensions} ${s.type.toLowerCase().includes('dock') ? 'SQF (Square Feet)' : (s.type.toLowerCase().includes('bulkhead') || s.type.toLowerCase().includes('rip-rap') || s.type.toLowerCase().includes('handrail')) ? 'Linear Feet' : 'Units'}\n`;
-                if (s.description) {
-                    projectDesc += `Specified Details / Materials / Hardware: "${s.description}"\n`;
+                const lowerType = s.type.toLowerCase();
+                const unitText = lowerType.includes('dock') || lowerType.includes('pier')
+                    ? 'SQF (Square Feet)'
+                    : (lowerType.includes('bulkhead') || lowerType.includes('rip-rap') || lowerType.includes('handrail') || lowerType.includes('fence'))
+                        ? 'Linear Feet (LF)'
+                        : 'Units';
+                projectDesc += `\n--- COMPONENT ${idx + 1}: ${s.type.toUpperCase()} ---\n`;
+                projectDesc += `Work Category: ${s.type}\n`;
+                projectDesc += `Dimensions / Quantity: ${s.dimensions} ${unitText}\n`;
+                if (s.description && s.description.trim()) {
+                    projectDesc += `Estimator Field Notes & Custom Specs: "${s.description.trim()}"\n`;
                 }
                 if (items.length > 0) {
-                    projectDesc += `Configured Components & Options: ${items.join(', ')}\n`;
-                }
-                if (s.customMaterialPrice || s.customLaborPrice) {
-                    projectDesc += `Rates: Material $${s.customMaterialPrice || 0}/unit, Labor $${s.customLaborPrice || 0}/unit\n`;
+                    projectDesc += `EXACT Selected Materials & Options (USE ONLY THESE): ${items.join(', ')}\n`;
                 }
             });
-            if (adjustments > 0) {
-                projectDesc += `\n--- ADDITIONAL WORK / ADJUSTMENTS ---\n`;
-                projectDesc += `Description: ${otherWorkDescription}\n`;
+            if (adjustments > 0 || (otherWorkDescription && otherWorkDescription.trim())) {
+                projectDesc += `\n--- ADDITIONAL WORK / SPECIAL SCOPE ITEM ---\n`;
+                projectDesc += `Description: ${otherWorkDescription.trim() || 'Additional marine project work / site adjustment'}\n`;
+            }
+            if (aiSpecialNotes.trim()) {
+                projectDesc += `\n--- SPECIAL ESTIMATOR INSTRUCTIONS (MAY BE IN SPANISH OR ENGLISH — TRANSLATE & INTEGRATE COHERENTLY INTO ENGLISH) ---\n`;
+                projectDesc += `${aiSpecialNotes.trim()}\n`;
             }
 
             const isContractDoc = docType === 'contract';
             const isFencingDoc = selectedDivision === 'fencing';
+            let systemPrompt = '';
             let prompt = '';
             if (isFencingDoc) {
+                systemPrompt = 'You are a professional residential and commercial fencing estimator for Coastal VA Fencing (100% Fully Insured — never mention any license numbers). Output strictly valid JSON in polished English.';
                 if (isContractDoc) {
                     prompt = `You are a professional residential and commercial fencing estimator and contract administrator preparing a comprehensive, highly formal and legally binding FENCING INSTALLATION CONTRACT & AGREEMENT for "Coastal VA Fencing", a premier 100% Fully Insured fencing installation contractor.
 
@@ -1266,61 +1278,75 @@ Return ONLY a valid JSON object matching this schema:
 }`;
                 }
             } else {
-                prompt = `You are a licensed master marine construction estimator and contract administrator preparing a comprehensive, highly professional ${isContractDoc ? 'CONSTRUCTION CONTRACT & AGREEMENT' : 'CONSTRUCTION PROPOSAL'} for "Coastal VA Marine Construction", a Commonwealth of Virginia DPOR Class A Contractor (Lic #2705188660, Classifications: DRY, MCC) and 100% Fully Licensed & Insured marine contracting firm.
+                const toneGuidance = aiTone === 'engineering'
+                    ? 'WRITING STYLE — DEEP TECHNICAL ENGINEERING: Use authoritative marine-engineering terminology (e.g., CCA marine-grade timber retention, piling penetration & cut-off elevations, hot-dipped galvanized or 316 stainless steel fasteners, lateral stability, tidal alignment). Provide 4 to 5 richly detailed technical bullets per component.'
+                    : aiTone === 'concise'
+                        ? 'WRITING STYLE — CONCISE & DIRECT: Keep every sentence crisp, executive, and direct with zero fluff. Provide 3 tight, high-impact bullets per component.'
+                        : 'WRITING STYLE — EXECUTIVE PRO (SOPHISTICATED CLIENT-READY): Write like a premier \$100K+ coastal marine construction firm presenting to discerning waterfront property owners. Polished, cohesive, authoritative, and crystal clear. Provide 4 well-crafted bullets per component.';
 
-Document Type: ${isContractDoc ? 'Legally Binding Construction Contract & Agreement' : 'Formal Construction Proposal'}
-Project Title: ${projectTitle.trim() ? projectTitle.trim() : (isContractDoc ? 'Marine Construction Contract & Agreement' : 'Marine Construction Proposal')}
-Client Name: ${clientName || 'Valued Client'}
-Project Address: ${clientAddress || 'Client Site Location'}
+                systemPrompt = `You are the Principal Marine Construction Estimator & Coastal Project Director at "Coastal VA Marine Construction LLC" (Commonwealth of Virginia DPOR Class A Contractor, License #2705188660, Classifications: DRY, MCC; 100% Fully Licensed & Insured, serving Hampton Roads, Virginia Beach, Norfolk & Chesapeake, VA).
 
-PROJECT OPTIONS & SPECIFICATIONS:
+YOUR CORE STANDARDS FOR COHERENCE & SOPHISTICATION:
+1. STRICT FACTUAL GROUNDING (ZERO HALLUCINATION): Only describe work, materials, decking, pilings, lifts, hardware, or structures that are explicitly present in the user's input components and notes. NEVER invent unrequested materials (for example: do NOT mention WearDeck if Yellow Pine was selected; do NOT mention rip-rap or vinyl bulkhead sheeting on a pure pier or boat lift job).
+2. SEAMLESS TRANSLATION & ELEVATION: Any field notes or instructions written in Spanish, Spanglish, or informal shorthand MUST be accurately translated and elevated into polished, executive American Marine Construction English with zero details dropped.
+3. UNIFIED COHESIVE PROJECT FLOW: Treat all components as ONE unified waterfront project with a logical construction sequence (site mobilization -> demolition/prep if included -> shoreline stabilization if included -> pilings & structural framing -> decking/dock -> boat lift/accessories -> final inspection & cleanup). Avoid repeating the same boilerplate sentences across multiple sections.
+4. NON-CONTRADICTORY EXCLUSIONS: Carefully review what IS included in the project before writing exclusions. NEVER exclude an item that IS included in the scope (e.g., if demolition, rip-rap, electrical, or handrail IS part of the scope or notes, do NOT list it under exclusions!).
+5. STRICT FORMATTING: Output 100% English plain text inside valid JSON. Never include markdown asterisks (** or *), hash symbols (#), backticks, or dollar prices anywhere inside the scope text.`;
+
+                prompt = `Prepare a highly sophisticated, technically coherent ${isContractDoc ? 'MARINE CONSTRUCTION CONTRACT & AGREEMENT' : 'EXECUTIVE MARINE CONSTRUCTION PROPOSAL'} based on the exact project parameters below.
+
+DOCUMENT TYPE: ${isContractDoc ? 'Legally Binding Marine Construction Contract & Agreement' : 'Formal Executive Marine Construction Proposal'}
+CLIENT: ${clientName || 'Valued Waterfront Property Owner'}
+PROJECT SITE: ${clientAddress || 'Waterfront Property Location'}
+USER-SPECIFIED TITLE: ${projectTitle.trim() ? `"${projectTitle.trim()}" (Use or polish slightly while preserving meaning)` : 'None — generate a sharp, executive, project-specific title reflecting the exact work below'}
+${toneGuidance}
+
+EXACT PROJECT SCOPE INPUTS (${activeSections.length} PRIMARY COMPONENT${activeSections.length === 1 ? '' : 'S'}):
 ${projectDesc}
 
-CRITICAL INSTRUCTIONS (MUST BE 100% IN ENGLISH):
-1. TITLE:
-   - If the user specified a Title ("${projectTitle.trim()}"), use it.
-   - If no title was specified, generate an accurate, formal, descriptive title in English based on the specifications (e.g. "${isContractDoc ? 'Contract Agreement for Bulkhead & Pier Construction' : 'Bulkhead Wood, Vinyl or Rip Rap Installation'}").
+REQUIRED JSON STRUCTURE & RULES:
+1. "title": Executive title in English matching the exact work being performed.
+2. "introduction": A cohesive 2-3 sentence executive overview uniting the client/site, the exact combination of work being delivered, and Coastal VA Marine Construction's standing as a Virginia DPOR Class A licensed (#2705188660) & 100% fully insured marine contractor.
+3. "mobilization": 2-3 tailored bullets for site mobilization, layout/elevation verification, and coastal jobsite protection appropriate ONLY to this scope (do not reference heavy barge mobilization for minor repairs unless relevant).
+4. "sections": MUST contain an entry for EVERY SINGLE primary component listed above (${activeSections.length} items${(adjustments > 0 || (otherWorkDescription && otherWorkDescription.trim())) ? ', plus 1 dedicated section for the Additional Work item' : ''}). Every selected material, dimension, and estimator note MUST appear coherently inside its matching section with ZERO cross-section material confusion or repetition.
+5. "qualityAndCleanup": 2-3 crisp bullets covering structural/fastener inspection, alignment checks, marine debris removal, and clean final site turnover.
+6. "inclusions": 3-4 concise bullets summarizing what is included (specified marine-grade materials, corrosion-resistant structural hardware, skilled Class A marine craftsmanship, mobilization, and post-construction cleanup).
+7. "exclusions": 4-6 coherent, project-aware marine exclusions (e.g., permits/engineering unless noted, unforeseen subsurface/underwater obstructions, utility tie-ins beyond specified scope, landscaping/site restoration, and written Change Order requirement for out-of-scope additions) — STRICTLY verified to never contradict any included work!
 
-2. MANDATORY ITEMIZED SPECIFICATIONS BREAKDOWN (EXTREMELY IMPORTANT):
-   - You MUST generate an item in the "sections" array for EVERY SINGLE section/option listed above.
-   - Total items to generate: ${activeSections.length}. It is strictly forbidden to skip or omit any section.
-   - For EACH item listed, provide at least 3 to 4 comprehensive, technical bullet points in English specifying:
-     * Specific materials, models, equipment, decking, and kits according to the user's input (e.g. Bulkhead T&G Wood, TW-95 vinyl sheeting, Class I rip-rap, HydroPort Epic PWC, etc.).
-     * Substructure framing, stringers, joists, pile specifications (e.g. 10" x 20' marine-treated pilings driven to refusal, 6x6x16 walers, tie rods), brackets, and marine-grade corrosion-resistant hardware.
-     * Anchoring, erosion prevention, filter cloth, alignment, code-compliant spacing, safety features, non-skid surface treatments, and marine craftsmanship.
-   - Every single detail provided in "Specified Details / Materials / Hardware" and "Configured Components & Options" MUST be explicitly included in that item's bullet points.
-   - Do NOT give generic or brief one-liners. Detail the exact components being utilized based on the user's input.
-
-3. ${isContractDoc ? 'CONTRACT AGREEMENT & SCOPE INTRODUCTION' : 'SCOPE OF WORK INTRODUCTION'}:
-   - Provide a 2 to 3 sentence formal introductory statement in English summarizing the project scope, coastal site preparation, and noting Coastal VA Marine Construction's standing as a Commonwealth of Virginia Class A licensed (#2705188660) and 100% fully insured marine contractor dedicated to superior marine craftsmanship.
-
-4. STANDARD EXCLUSIONS:
-   - Include standard marine industry exclusions in English.
-
-5. FORMATTING RULES (STRICT):
-   - ALL OUTPUT MUST BE 100% IN ENGLISH.
-   - Output PLAIN TEXT ONLY within the JSON fields. NO markdown bolding (**), NO asterisks (*), NO markdown hashes (#), NO backticks.
-   - DO NOT mention dollar amounts or prices in the scope bullet text.
-
-Return ONLY a valid JSON object matching this schema:
+Return ONLY a valid JSON object matching this exact schema:
 {
-  "title": "Descriptive Project Title in English",
-  "introduction": "Professional 2-3 sentence introductory overview paragraph in English.",
+  "title": "Executive Project Title in English",
+  "introduction": "Cohesive 2-3 sentence executive overview in English.",
+  "mobilization": [
+    "Mobilization and site preparation bullet tailored to this project...",
+    "Layout, elevation verification, and jobsite protection bullet..."
+  ],
   "sections": [
     {
-      "name": "${isContractDoc ? 'SECTION TITLE (e.g. BULKHEAD - WOOD)' : 'OPTION TITLE (e.g. BULKHEAD - WOOD)'}",
+      "name": "CONCISE TECHNICAL SECTION TITLE",
       "bullets": [
-        "Comprehensive bullet detailing materials, models, dimensions, and specifications in English...",
-        "Comprehensive bullet detailing structural framing, pilings, brackets, anchoring, and marine fasteners in English...",
-        "Comprehensive bullet detailing alignment, safety standards, non-skid finishing, and coastal durability in English..."
+        "Detailed, strictly grounded specification bullet 1...",
+        "Detailed, strictly grounded specification bullet 2...",
+        "Detailed, strictly grounded specification bullet 3...",
+        "Detailed, strictly grounded specification bullet 4..."
       ]
     }
   ],
+  "qualityAndCleanup": [
+    "Final structural inspection and alignment verification bullet...",
+    "Marine debris removal and clean project turnover bullet..."
+  ],
+  "inclusions": [
+    "All specified marine-grade materials, structural components, and corrosion-resistant hardware.",
+    "Skilled Virginia Class A marine construction labor, equipment mobilization, and project supervision.",
+    "Complete construction debris removal and final jobsite cleanup."
+  ],
   "exclusions": [
-    "Permits, regulatory filings, and engineering drawings (unless specifically noted)",
-    "Geotechnical soil testing or environmental surveys",
-    "Hidden subsurface or underwater obstructions",
-    "Electrical service connection / high-voltage utility tie-ins beyond rough-in"
+    "Permits, regulatory agency filings, and sealed engineering drawings unless explicitly specified.",
+    "Hidden subsurface or underwater obstructions, submerged rock, or unforeseen geotechnical conditions.",
+    "Electrical utility service connections or high-voltage tie-ins beyond the specified scope.",
+    "Landscaping, irrigation, or shoreline vegetation restoration outside the immediate work zone.",
+    "Any additional work or field modifications outside the agreed scope shall require a written Change Order approved prior to execution."
   ]
 }`;
             };
@@ -1330,8 +1356,11 @@ Return ONLY a valid JSON object matching this schema:
                 headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
                 body: JSON.stringify({
                     model: "gpt-4o",
-                    messages: [{ role: "user", content: prompt }],
-                    temperature: 0.2,
+                    messages: [
+                        { role: "system", content: systemPrompt },
+                        { role: "user", content: prompt }
+                    ],
+                    temperature: isFencingDoc ? 0.2 : 0.15,
                     response_format: { type: "json_object" }
                 })
             });
@@ -1358,14 +1387,17 @@ Return ONLY a valid JSON object matching this schema:
             }
 
             // Assemble the comprehensive Scope of Work
+            const stripMd = (txt: string) =>
+                String(txt || '').replace(/\*\*/g, '').replace(/__/g, '').replace(/`/g, '').trim();
+
             let fullScope = "";
             if (resolvedTitle) {
-                const cleanTitle = resolvedTitle.replace(/^PROJECT:\s*/i, '').trim();
+                const cleanTitle = stripMd(resolvedTitle).replace(/^PROJECT:\s*/i, '').trim();
                 fullScope += `PROJECT: ${cleanTitle.toUpperCase()}\n\n`;
             }
 
             // Introduction / Scope of Work header
-            const intro = (parsed.introduction || parsed.intro || (typeof parsed.scopeOfWork === 'string' && !parsed.scopeOfWork.toUpperCase().includes('OPTION') && !parsed.scopeOfWork.toUpperCase().includes('SECTION') && !parsed.scopeOfWork.match(/\b\d+\s*-\s*[A-Z]/) ? parsed.scopeOfWork : '') || '').trim();
+            const intro = stripMd(parsed.introduction || parsed.intro || (typeof parsed.scopeOfWork === 'string' && !parsed.scopeOfWork.toUpperCase().includes('OPTION') && !parsed.scopeOfWork.toUpperCase().includes('SECTION') && !parsed.scopeOfWork.match(/\b\d+\s*-\s*[A-Z]/) ? parsed.scopeOfWork : '') || '');
             if (isContractDoc) {
                 if (isFencingDoc) {
                     fullScope += `CONTRACT AGREEMENT & SCOPE OF WORK:\n${intro || 'This Fencing Construction Agreement and Contract is entered into between Coastal VA Fencing (100% Fully Insured) and the Client. All fencing installation, materials, and workmanship described herein shall be performed in a professional manner according to standard fencing practices and specifications.'}\n\n`;
@@ -1375,17 +1407,28 @@ Return ONLY a valid JSON object matching this schema:
             } else if (isFencingDoc) {
                 fullScope += `SCOPE OF WORK:\n${intro || 'Coastal VA Fencing (100% Fully Insured) is pleased to present this comprehensive proposal for professional fencing installation services. All work will be executed with premium-grade fencing materials, proven craftsmanship, and dedicated property care.'}\n\n`;
             } else {
-                fullScope += `SCOPE OF WORK:\n${intro || 'Coastal VA Marine Construction (Commonwealth of Virginia DPOR Class A Contractor Lic #2705188660, 100% Fully Licensed & Insured) is pleased to present this comprehensive proposal. All work will be executed with premium marine-grade materials, proven craftsmanship, and strict adherence to coastal building standards.'}\n\n`;
+                fullScope += `SCOPE OF WORK:\n${intro || 'Coastal VA Marine Construction (Commonwealth of Virginia DPOR Class A Contractor Lic #2705188660, 100% Fully Licensed & Insured) is pleased to present this comprehensive executive proposal. All work will be executed with marine-grade materials, proven structural craftsmanship, and strict adherence to coastal building standards.'}\n\n`;
+            }
+
+            // Marine Executive Section: Site Preparation & Mobilization (when provided)
+            if (!isFencingDoc && Array.isArray(parsed.mobilization) && parsed.mobilization.length > 0) {
+                const mobBullets = parsed.mobilization
+                    .map((b: string) => stripMd(b).replace(/^[-*•\d\.)\s]+/, '').trim())
+                    .filter((b: string) => b.length > 0);
+                if (mobBullets.length > 0) {
+                    fullScope += `SITE PREPARATION & MOBILIZATION:\n`;
+                    mobBullets.forEach((b: string) => { fullScope += `- ${b}\n`; });
+                    fullScope += '\n';
+                }
             }
 
             // Render Sections / Options
             let renderedSectionsCount = 0;
-            const itemLabel = isContractDoc ? 'SECTION' : '';
             if (Array.isArray(parsed.sections) && parsed.sections.length > 0) {
                 parsed.sections.forEach((sec: any, idx: number) => {
                     const fallbackName = activeSections[idx] ? activeSections[idx].type : (isContractDoc ? `SECTION ${idx + 1}` : `${idx + 1}`);
-                    const rawName = sec.name || sec.title || sec.heading || fallbackName;
-                    const cleanName = rawName.replace(/^(OPTION|SECTION|\d+)\s*[-:.]*\s*/i, '').trim();
+                    const rawName = stripMd(sec.name || sec.title || sec.heading || fallbackName);
+                    const cleanName = rawName.replace(/^(OPTION|SECTION|COMPONENT|\d+)\s*[-:.]*\s*/i, '').trim();
 
                     let bullets: string[] = [];
                     if (Array.isArray(sec.bullets)) bullets = sec.bullets;
@@ -1394,7 +1437,7 @@ Return ONLY a valid JSON object matching this schema:
                     else if (typeof sec.details === 'string') bullets = sec.details.split('\n');
 
                     const cleanBullets = bullets
-                        .map((b: string) => b.replace(/^[-*•\d\.)\s]+/, '').trim())
+                        .map((b: string) => stripMd(b).replace(/^[-*•\d\.)\s]+/, '').trim())
                         .filter((b: string) => b.length > 0);
 
                     if (cleanBullets.length > 0) {
@@ -1410,6 +1453,29 @@ Return ONLY a valid JSON object matching this schema:
                         renderedSectionsCount++;
                     }
                 });
+            }
+
+            // Marine Executive Sections: Quality Assurance & Final Cleanup + Project Inclusions
+            if (!isFencingDoc && Array.isArray(parsed.qualityAndCleanup) && parsed.qualityAndCleanup.length > 0) {
+                const qaBullets = parsed.qualityAndCleanup
+                    .map((b: string) => stripMd(b).replace(/^[-*•\d\.)\s]+/, '').trim())
+                    .filter((b: string) => b.length > 0);
+                if (qaBullets.length > 0) {
+                    fullScope += `QUALITY ASSURANCE & FINAL CLEANUP:\n`;
+                    qaBullets.forEach((b: string) => { fullScope += `- ${b}\n`; });
+                    fullScope += '\n';
+                }
+            }
+
+            if (!isFencingDoc && Array.isArray(parsed.inclusions) && parsed.inclusions.length > 0) {
+                const incBullets = parsed.inclusions
+                    .map((b: string) => stripMd(b).replace(/^[-*•\d\.)\s]+/, '').trim())
+                    .filter((b: string) => b.length > 0);
+                if (incBullets.length > 0) {
+                    fullScope += `PROJECT INCLUSIONS:\n`;
+                    incBullets.forEach((b: string) => { fullScope += `- ${b}\n`; });
+                    fullScope += '\n';
+                }
             }
 
             // If parsed.sections didn't render or was missing sections completely:
@@ -1491,6 +1557,69 @@ Return ONLY a valid JSON object matching this schema:
             setErrorMsg("Error: " + err.message);
         } finally {
             setIsGenerating(false);
+        }
+    };
+
+    // One-Click Executive Polish & Coherence Check for any existing/edited proposal text
+    const handlePolishScopeWithAI = async () => {
+        if (!scopeOfWork.trim()) return;
+        setErrorMsg('');
+        if (!apiKey) { setErrorMsg("Please enter OpenAI API Key."); setShowSettings(true); return; }
+
+        setIsPolishing(true);
+        try {
+            const isFencingDoc = selectedDivision === 'fencing';
+            const isContractDoc = docType === 'contract';
+            const sectionsContext = sections.map((s, i) => {
+                const items = getItemsForType(s.type).filter(it => s.selectedItems.includes(it.id)).map(it => it.label);
+                return `${i + 1}. ${s.type} (${s.dimensions}): ${items.join(', ')}${s.description ? ` — ${s.description}` : ''}`;
+            }).join('\n');
+
+            const sysMsg = isFencingDoc
+                ? 'You are a Senior Proposal Editor for Coastal VA Fencing (100% Fully Insured — NEVER mention any license number). Polish the scope into crisp, coherent, executive English plain text without markdown symbols or dollar amounts.'
+                : 'You are the Principal Marine Proposal Editor for Coastal VA Marine Construction LLC (VA DPOR Class A Lic #2705188660, Classifications: DRY, MCC, 100% Fully Licensed & Insured). Your job is to elevate the proposal into a sophisticated, cohesive, technically accurate executive document in plain English. Eliminate repetition, fix any Spanish/Spanglish or awkward phrasing, ensure all technical specs match the listed project sections with zero contradictions (never exclude anything that is included!), keep clear uppercase headings and clean "- " bullets, and output PLAIN TEXT ONLY with NO markdown (** or #) and NO dollar figures.';
+
+            const userMsg = `DOCUMENT TYPE: ${isContractDoc ? 'Contract & Agreement' : 'Executive Proposal'}
+CLIENT: ${clientName || 'Valued Client'}
+SITE: ${clientAddress || 'Project Site'}
+TONE: ${aiTone === 'engineering' ? 'Deep Technical Marine Engineering' : aiTone === 'concise' ? 'Concise & Direct Executive' : 'Sophisticated Executive Pro'}
+${sectionsContext ? `\nACTUAL PROJECT SECTIONS:\n${sectionsContext}` : ''}
+${aiSpecialNotes.trim() ? `\nADDITIONAL ESTIMATOR INSTRUCTIONS (INTEGRATE COHERENTLY):\n${aiSpecialNotes.trim()}` : ''}
+
+CURRENT SCOPE DRAFT TO POLISH & MAKE COHERENT:
+${scopeOfWork}
+
+Return ONLY the polished plain-text document ready for PDF export.`;
+
+            const res = await fetch('https://api.openai.com/v1/chat/completions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+                body: JSON.stringify({
+                    model: "gpt-4o",
+                    messages: [
+                        { role: "system", content: sysMsg },
+                        { role: "user", content: userMsg }
+                    ],
+                    temperature: 0.15
+                })
+            });
+            const data = await res.json();
+            if (data.error) throw new Error(data.error.message);
+            const polished = String(data.choices?.[0]?.message?.content || '')
+                .replace(/\*\*/g, '')
+                .replace(/__/g, '')
+                .replace(/```[a-z]*\n?/gi, '')
+                .replace(/```/g, '')
+                .trim();
+
+            if (polished.length > 20) {
+                setScopeOfWork(polished);
+                showToast('success', 'Proposal polished & refined for executive coherence!');
+            }
+        } catch (err: any) {
+            setErrorMsg('Polish error: ' + (err?.message || 'Failed to polish scope'));
+        } finally {
+            setIsPolishing(false);
         }
     };
 
@@ -1773,26 +1902,66 @@ Return ONLY a valid JSON object matching this schema:
                 displayScope = displayScope.trimEnd() + "\n\n" + fencingExclusions;
             }
         }
-        const lines = doc.splitTextToSize(displayScope, width - margin * 2);
-        for (let i = 0; i < lines.length; i++) {
-            if (y > height - 25) {
-                drawFooter();
-                doc.addPage();
-                drawHeader();
+        // Render structured executive scope with crisp headings, visual section breathing space, and clean bullet indentation
+        const rawParagraphs = displayScope.split('\n');
+        const headingRegex = /^(PROJECT:|SCOPE OF WORK:|CONTRACT AGREEMENT & SCOPE OF WORK:|EXECUTIVE OVERVIEW:|SITE PREPARATION & MOBILIZATION:|QUALITY ASSURANCE & FINAL CLEANUP:|PROJECT INCLUSIONS:|PROJECT EXCLUSIONS:|STANDARD EXCLUSIONS:|PAYMENT TERMS:|OPTION\s+\d+|SECTION\s+\d+|\d+\s*[-.:]\s+[A-Z])/i;
+
+        for (let pIdx = 0; pIdx < rawParagraphs.length; pIdx++) {
+            const rawLine = rawParagraphs[pIdx];
+            const trimmed = rawLine.trim();
+
+            if (!trimmed) {
+                y += 2.2;
+                continue;
             }
-            const line = lines[i];
-            const isHeading = /^(PROJECT:|SCOPE OF WORK:|CONTRACT AGREEMENT & SCOPE OF WORK:|OPTION\s+\d+|SECTION\s+\d+|\d+\s*[-.:]\s+[A-Z]|STANDARD EXCLUSIONS:|PAYMENT TERMS:)/i.test(line.trim());
+
+            const isHeading = headingRegex.test(trimmed);
+            const isBullet = trimmed.startsWith('- ') || trimmed.startsWith('• ');
+
+            if (isHeading && pIdx > 0) {
+                y += 1.6;
+            }
+
             if (isHeading) {
                 doc.setFont("helvetica", "bold");
-                doc.setFontSize(9);
-                doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
+                doc.setFontSize(9.2);
+                doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
             } else {
                 doc.setFont("helvetica", "normal");
-                doc.setFontSize(8.5);
+                doc.setFontSize(8.6);
                 doc.setTextColor(BODY[0], BODY[1], BODY[2]);
             }
-            doc.text(line, margin, y);
-            y += 4.5;
+
+            const textX = isBullet ? margin + 3.5 : margin;
+            const maxLineW = width - margin - textX;
+            const cleanText = isBullet ? trimmed.replace(/^[-•]\s*/, '') : trimmed;
+            const wrapped = doc.splitTextToSize(cleanText, maxLineW);
+
+            for (let wIdx = 0; wIdx < wrapped.length; wIdx++) {
+                if (y > height - 24) {
+                    drawFooter();
+                    doc.addPage();
+                    drawHeader();
+                    if (isHeading) {
+                        doc.setFont("helvetica", "bold");
+                        doc.setFontSize(9.2);
+                        doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
+                    } else {
+                        doc.setFont("helvetica", "normal");
+                        doc.setFontSize(8.6);
+                        doc.setTextColor(BODY[0], BODY[1], BODY[2]);
+                    }
+                }
+                if (isBullet && wIdx === 0) {
+                    doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
+                    doc.setFont("helvetica", "bold");
+                    doc.text("•", margin + 0.8, y);
+                    doc.setTextColor(BODY[0], BODY[1], BODY[2]);
+                    doc.setFont("helvetica", "normal");
+                }
+                doc.text(wrapped[wIdx], textX, y);
+                y += isHeading ? 4.8 : 4.3;
+            }
         }
 
         drawFooter();
@@ -3132,8 +3301,66 @@ Return ONLY a valid JSON object matching this schema:
                             </button>
                         </div>
 
+                        {/* Sophisticated AI Controls (Style Preset + Special Notes in English or Spanish) */}
+                        {!manualMode && selectedDivision === 'marine' && (
+                            <div className="mb-4 bg-slate-50/90 border border-slate-200/80 rounded-2xl p-3 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                                        <Sparkles className="w-3 h-3 text-cyan-600" /> Proposal Style
+                                    </span>
+                                    <div className="flex bg-white p-0.5 rounded-xl border border-slate-200 gap-0.5">
+                                        {([
+                                            { id: 'executive', label: 'Executive Pro' },
+                                            { id: 'engineering', label: 'Engineering' },
+                                            { id: 'concise', label: 'Concise' }
+                                        ] as const).map(opt => (
+                                            <button
+                                                key={opt.id}
+                                                type="button"
+                                                onClick={() => setAiTone(opt.id)}
+                                                className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition-all ${
+                                                    aiTone === opt.id
+                                                        ? 'bg-[#0a192f] text-cyan-400 shadow-sm'
+                                                        : 'text-slate-500 hover:text-slate-800'
+                                                }`}
+                                            >
+                                                {opt.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                                <div>
+                                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">
+                                        Special AI Instructions / Context (English o Español — Optional)
+                                    </label>
+                                    <textarea
+                                        rows={2}
+                                        value={aiSpecialNotes}
+                                        onChange={e => setAiSpecialNotes(e.target.value)}
+                                        placeholder="Ej: Incluir demolición del muelle viejo, cliente quiere WearDeck gris y barandas blancas, acceso por barcaza..."
+                                        className="w-full bg-white border border-slate-200 focus:border-cyan-400 rounded-xl px-3 py-2 text-xs text-slate-700 font-medium outline-none resize-none placeholder:text-slate-400"
+                                    />
+                                </div>
+                            </div>
+                        )}
+
                         {proposalReady ? (
                             <div className="flex flex-col gap-4">
+                                <div className="flex items-center justify-between gap-2 -mb-2">
+                                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                                        Generated Executive Scope (Editable)
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={handlePolishScopeWithAI}
+                                        disabled={isPolishing || isGenerating}
+                                        className="bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wide flex items-center gap-1 transition-all active:scale-95"
+                                        title="Refine grammar, remove repetition, and ensure zero contradictions with AI"
+                                    >
+                                        {isPolishing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                                        <span>{isPolishing ? 'Polishing...' : 'Polish & Improve Coherence (AI)'}</span>
+                                    </button>
+                                </div>
                                 <textarea
                                     value={scopeOfWork}
                                     onChange={e => setScopeOfWork(e.target.value)}
