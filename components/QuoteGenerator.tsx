@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Bot, FileText, FileCheck, Loader2, Settings, Plus, Trash2, Check, Layers, MessageSquare, Edit3, X, RotateCcw, DollarSign, Save, Sparkles, Camera, ImagePlus, ShieldCheck, Award, Anchor, FolderOpen, Search, ArrowRight, CheckCircle2, Clock, Link2 } from 'lucide-react';
+import { Bot, FileText, FileCheck, Loader2, Settings, Plus, Trash2, Check, Layers, MessageSquare, Edit3, X, RotateCcw, DollarSign, Save, Sparkles, Camera, ImagePlus, ShieldCheck, Award, Anchor, FolderOpen, Search, ArrowRight, CheckCircle2, Clock, Link2, Bold, Heading, Eye } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { PricingItem, DEFAULT_CATALOG, getDefaultCatalog, calculateInteractivePrice } from '../utils/pricingCalculator';
 import { supabase } from '../src/supabaseClient';
@@ -170,6 +170,8 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     // Manual mode: user types scope directly without AI
     const [manualMode, setManualMode] = useState(false);
     const [showProjectSummary, setShowProjectSummary] = useState(true);
+    const [scopePreviewMode, setScopePreviewMode] = useState(false);
+    const scopeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
     // Attached Photos State
     const [attachedPhotos, setAttachedPhotos] = useState<AttachedPhoto[]>([]);
@@ -1623,6 +1625,148 @@ Return ONLY the polished plain-text document ready for PDF export.`;
         }
     };
 
+    // ── BOLD & TITLE FORMATTING HELPERS (Works in Editor, Tap-to-Bold Preview, AND PDF Export!) ──
+    const TITLE_LINE_REGEX = /^(PROJECT:|SCOPE OF WORK:|CONTRACT AGREEMENT & SCOPE OF WORK:|EXECUTIVE OVERVIEW:|SITE PREPARATION & MOBILIZATION:|QUALITY ASSURANCE & FINAL CLEANUP:|PROJECT INCLUSIONS:|PROJECT EXCLUSIONS:|STANDARD EXCLUSIONS:|PAYMENT TERMS:|OPTION\s+\d+|SECTION\s+\d+|\d+\s*[-.:]\s+[A-Z])/i;
+
+    const isLineTitleCandidate = (rawLine: string): boolean => {
+        const clean = rawLine.trim().replace(/^\*\*(.*)\*\*$/, '$1').trim();
+        if (!clean || clean.startsWith('- ') || clean.startsWith('• ')) return false;
+        if (TITLE_LINE_REGEX.test(clean)) return true;
+        if (clean.endsWith(':') && clean.length <= 90) return true;
+        if (clean.length >= 4 && clean.length <= 75 && clean === clean.toUpperCase() && /[A-Z]/.test(clean)) return true;
+        return false;
+    };
+
+    // Toggle **bold** on selected text inside textarea (or on current line if no text selected)
+    const handleToggleSelectionBold = () => {
+        const ta = scopeTextareaRef.current;
+        if (!ta) {
+            handleAutoBoldTitles();
+            return;
+        }
+        const start = ta.selectionStart;
+        const end = ta.selectionEnd;
+        const text = scopeOfWork || '';
+
+        if (start !== end) {
+            const selected = text.slice(start, end);
+            const before = text.slice(0, start);
+            const after = text.slice(end);
+
+            let nextText = '';
+            let nextStart = start;
+            let nextEnd = end;
+
+            // Unwrap if selection itself is wrapped in **...**
+            if (selected.startsWith('**') && selected.endsWith('**') && selected.length > 4) {
+                const unwrapped = selected.slice(2, -2);
+                nextText = before + unwrapped + after;
+                nextEnd = start + unwrapped.length;
+            } else if (before.endsWith('**') && after.startsWith('**')) {
+                // Unwrap if ** are immediately outside selection
+                nextText = before.slice(0, -2) + selected + after.slice(2);
+                nextStart = start - 2;
+                nextEnd = end - 2;
+            } else {
+                nextText = `${before}**${selected}**${after}`;
+                nextStart = start + 2;
+                nextEnd = end + 2;
+            }
+
+            setScopeOfWork(nextText);
+            setTimeout(() => {
+                ta.focus();
+                ta.setSelectionRange(nextStart, nextEnd);
+            }, 0);
+        } else {
+            // No selection -> toggle bold on the ENTIRE current line!
+            const lineStart = text.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+            const rawLineEnd = text.indexOf('\n', start);
+            const lineEnd = rawLineEnd === -1 ? text.length : rawLineEnd;
+            const line = text.slice(lineStart, lineEnd);
+            const trimmed = line.trim();
+            if (!trimmed) return;
+
+            const leadingWs = line.slice(0, line.indexOf(trimmed));
+            const isAlreadyBold = trimmed.startsWith('**') && trimmed.endsWith('**') && trimmed.length > 4;
+            const replaced = isAlreadyBold
+                ? leadingWs + trimmed.slice(2, -2)
+                : `${leadingWs}**${trimmed}**`;
+
+            const nextText = text.slice(0, lineStart) + replaced + text.slice(lineEnd);
+            setScopeOfWork(nextText);
+            setTimeout(() => {
+                ta.focus();
+                const caret = lineStart + replaced.length;
+                ta.setSelectionRange(caret, caret);
+            }, 0);
+        }
+    };
+
+    // One-click: Auto-mark all section titles & headings in bold (**...**)
+    const handleAutoBoldTitles = () => {
+        if (!scopeOfWork.trim()) return;
+        let boldedCount = 0;
+        const lines = scopeOfWork.split('\n').map(line => {
+            const trimmed = line.trim();
+            if (!trimmed) return line;
+            if (isLineTitleCandidate(trimmed)) {
+                boldedCount++;
+                if (trimmed.startsWith('**') && trimmed.endsWith('**')) return line;
+                const leadingWs = line.slice(0, line.indexOf(trimmed));
+                return `${leadingWs}**${trimmed}**`;
+            }
+            return line;
+        });
+        setScopeOfWork(lines.join('\n'));
+        showToast('success', `${boldedCount} title(s) marked in bold! Click "Preview Bold" or Export PDF to view.`);
+    };
+
+    // Toggle bold on a specific line index directly from the Interactive Bold Preview!
+    const handleToggleLineBoldByIndex = (lineIdx: number) => {
+        const lines = (scopeOfWork || '').split('\n');
+        if (lineIdx < 0 || lineIdx >= lines.length) return;
+        const line = lines[lineIdx];
+        const trimmed = line.trim();
+        if (!trimmed) return;
+
+        const leadingWs = line.slice(0, line.indexOf(trimmed));
+        const isBullet = trimmed.startsWith('- ') || trimmed.startsWith('• ');
+        if (isBullet) {
+            const prefix = trimmed.slice(0, 2);
+            const body = trimmed.slice(2).trim();
+            const alreadyBold = body.startsWith('**') && body.endsWith('**') && body.length > 4;
+            lines[lineIdx] = alreadyBold
+                ? `${leadingWs}${prefix}${body.slice(2, -2)}`
+                : `${leadingWs}${prefix}**${body}**`;
+        } else {
+            const alreadyBold = trimmed.startsWith('**') && trimmed.endsWith('**') && trimmed.length > 4;
+            lines[lineIdx] = alreadyBold
+                ? `${leadingWs}${trimmed.slice(2, -2)}`
+                : `${leadingWs}**${trimmed}**`;
+        }
+        setScopeOfWork(lines.join('\n'));
+    };
+
+    // Parse inline **bold** segments for React Preview & PDF rendering
+    const parseInlineBoldSegments = (text: string): { text: string; bold: boolean }[] => {
+        const parts: { text: string; bold: boolean }[] = [];
+        const regex = /\*\*(.+?)\*\*/g;
+        let lastIdx = 0;
+        let m: RegExpExecArray | null;
+        while ((m = regex.exec(text)) !== null) {
+            if (m.index > lastIdx) {
+                parts.push({ text: text.slice(lastIdx, m.index), bold: false });
+            }
+            parts.push({ text: m[1], bold: true });
+            lastIdx = regex.lastIndex;
+        }
+        if (lastIdx < text.length) {
+            parts.push({ text: text.slice(lastIdx), bold: false });
+        }
+        return parts.length > 0 ? parts : [{ text, bold: false }];
+    };
+
     // PDF Generation - Premium Modern Formal Design (Supports Proposal, Contract & Fencing)
     const generatePDF = (overrideDocType?: 'proposal' | 'contract' | 'fencing', overrideDivision?: 'marine' | 'fencing') => {
         const activeDocType = overrideDocType || docType;
@@ -1902,7 +2046,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                 displayScope = displayScope.trimEnd() + "\n\n" + fencingExclusions;
             }
         }
-        // Render structured executive scope with crisp headings, visual section breathing space, and clean bullet indentation
+        // Render structured executive scope with full-line bold headings, inline **bold** segments, visual spacing, and bullet indentation
         const rawParagraphs = displayScope.split('\n');
         const headingRegex = /^(PROJECT:|SCOPE OF WORK:|CONTRACT AGREEMENT & SCOPE OF WORK:|EXECUTIVE OVERVIEW:|SITE PREPARATION & MOBILIZATION:|QUALITY ASSURANCE & FINAL CLEANUP:|PROJECT INCLUSIONS:|PROJECT EXCLUSIONS:|STANDARD EXCLUSIONS:|PAYMENT TERMS:|OPTION\s+\d+|SECTION\s+\d+|\d+\s*[-.:]\s+[A-Z])/i;
 
@@ -1915,52 +2059,103 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                 continue;
             }
 
-            const isHeading = headingRegex.test(trimmed);
             const isBullet = trimmed.startsWith('- ') || trimmed.startsWith('• ');
+            const withoutBullet = isBullet ? trimmed.replace(/^[-•]\s*/, '') : trimmed;
+            const isExplicitFullBold = withoutBullet.startsWith('**') && withoutBullet.endsWith('**') && withoutBullet.length > 4 && !withoutBullet.slice(2, -2).includes('**');
+            const strippedForHeadingCheck = withoutBullet.replace(/\*\*/g, '').trim();
+            const isAutoHeading = !isBullet && headingRegex.test(strippedForHeadingCheck);
+            const isHeading = isAutoHeading || (!isBullet && isExplicitFullBold);
+            const hasInlineBold = !isHeading && /\*\*.+?\*\*/.test(withoutBullet);
 
             if (isHeading && pIdx > 0) {
-                y += 1.6;
-            }
-
-            if (isHeading) {
-                doc.setFont("helvetica", "bold");
-                doc.setFontSize(9.2);
-                doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
-            } else {
-                doc.setFont("helvetica", "normal");
-                doc.setFontSize(8.6);
-                doc.setTextColor(BODY[0], BODY[1], BODY[2]);
+                y += 1.8;
             }
 
             const textX = isBullet ? margin + 3.5 : margin;
             const maxLineW = width - margin - textX;
-            const cleanText = isBullet ? trimmed.replace(/^[-•]\s*/, '') : trimmed;
-            const wrapped = doc.splitTextToSize(cleanText, maxLineW);
 
-            for (let wIdx = 0; wIdx < wrapped.length; wIdx++) {
-                if (y > height - 24) {
-                    drawFooter();
-                    doc.addPage();
-                    drawHeader();
-                    if (isHeading) {
+            if (!hasInlineBold) {
+                const fontStyle = (isHeading || isExplicitFullBold) ? 'bold' : 'normal';
+                const fontSize = isHeading ? 9.3 : 8.6;
+                const textColor = (isHeading || isExplicitFullBold) ? NAVY : BODY;
+                doc.setFont("helvetica", fontStyle);
+                doc.setFontSize(fontSize);
+                doc.setTextColor(textColor[0], textColor[1], textColor[2]);
+
+                const cleanText = withoutBullet.replace(/\*\*/g, '');
+                const wrapped = doc.splitTextToSize(cleanText, maxLineW);
+
+                for (let wIdx = 0; wIdx < wrapped.length; wIdx++) {
+                    if (y > height - 24) {
+                        drawFooter();
+                        doc.addPage();
+                        drawHeader();
+                        doc.setFont("helvetica", fontStyle);
+                        doc.setFontSize(fontSize);
+                        doc.setTextColor(textColor[0], textColor[1], textColor[2]);
+                    }
+                    if (isBullet && wIdx === 0) {
+                        doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
                         doc.setFont("helvetica", "bold");
-                        doc.setFontSize(9.2);
-                        doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
+                        doc.text("•", margin + 0.8, y);
+                        doc.setTextColor(textColor[0], textColor[1], textColor[2]);
+                        doc.setFont("helvetica", fontStyle);
+                    }
+                    doc.text(wrapped[wIdx], textX, y);
+                    y += isHeading ? 4.9 : 4.3;
+                }
+            } else {
+                // Inline mixed bold & normal segments with exact word-by-word PDF wrapping
+                const segments = parseInlineBoldSegments(withoutBullet);
+                const tokens: { word: string; bold: boolean }[] = [];
+                segments.forEach(seg => {
+                    const pieces = seg.text.split(/(\s+)/).filter(p => p.length > 0);
+                    pieces.forEach(p => tokens.push({ word: p, bold: seg.bold }));
+                });
+
+                const fontSize = 8.6;
+                doc.setFontSize(fontSize);
+                const builtLines: { word: string; bold: boolean }[][] = [];
+                let curLine: { word: string; bold: boolean }[] = [];
+                let curW = 0;
+
+                for (const tok of tokens) {
+                    doc.setFont("helvetica", tok.bold ? "bold" : "normal");
+                    const tokW = doc.getTextWidth(tok.word);
+                    if (curLine.length > 0 && curW + tokW > maxLineW && tok.word.trim().length > 0) {
+                        builtLines.push(curLine);
+                        curLine = tok.word.trim().length > 0 ? [tok] : [];
+                        curW = tok.word.trim().length > 0 ? tokW : 0;
                     } else {
-                        doc.setFont("helvetica", "normal");
-                        doc.setFontSize(8.6);
-                        doc.setTextColor(BODY[0], BODY[1], BODY[2]);
+                        if (curLine.length === 0 && tok.word.trim().length === 0) continue;
+                        curLine.push(tok);
+                        curW += tokW;
                     }
                 }
-                if (isBullet && wIdx === 0) {
-                    doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
-                    doc.setFont("helvetica", "bold");
-                    doc.text("•", margin + 0.8, y);
-                    doc.setTextColor(BODY[0], BODY[1], BODY[2]);
-                    doc.setFont("helvetica", "normal");
+                if (curLine.length > 0) builtLines.push(curLine);
+
+                for (let lIdx = 0; lIdx < builtLines.length; lIdx++) {
+                    if (y > height - 24) {
+                        drawFooter();
+                        doc.addPage();
+                        drawHeader();
+                        doc.setFontSize(fontSize);
+                    }
+                    if (isBullet && lIdx === 0) {
+                        doc.setTextColor(accentColor[0], accentColor[1], accentColor[2]);
+                        doc.setFont("helvetica", "bold");
+                        doc.text("•", margin + 0.8, y);
+                    }
+                    let cursorX = textX;
+                    for (const tok of builtLines[lIdx]) {
+                        doc.setFont("helvetica", tok.bold ? "bold" : "normal");
+                        const c = tok.bold ? NAVY : BODY;
+                        doc.setTextColor(c[0], c[1], c[2]);
+                        doc.text(tok.word, cursorX, y);
+                        cursorX += doc.getTextWidth(tok.word);
+                    }
+                    y += 4.3;
                 }
-                doc.text(wrapped[wIdx], textX, y);
-                y += isHeading ? 4.8 : 4.3;
             }
         }
 
@@ -3346,27 +3541,104 @@ Return ONLY the polished plain-text document ready for PDF export.`;
 
                         {proposalReady ? (
                             <div className="flex flex-col gap-4">
-                                <div className="flex items-center justify-between gap-2 -mb-2">
-                                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">
-                                        Generated Executive Scope (Editable)
-                                    </span>
+                                {/* Bold & Title Formatting Toolbar */}
+                                <div className="bg-slate-100/90 border border-slate-200 rounded-xl p-2 flex flex-wrap items-center justify-between gap-1.5 -mb-2">
+                                    <div className="flex flex-wrap items-center gap-1">
+                                        <button
+                                            type="button"
+                                            onMouseDown={e => e.preventDefault()}
+                                            onClick={handleToggleSelectionBold}
+                                            disabled={scopePreviewMode}
+                                            className="bg-white hover:bg-slate-900 hover:text-white disabled:opacity-40 text-slate-800 border border-slate-200 px-2.5 py-1.5 rounded-lg text-[11px] font-black flex items-center gap-1 shadow-xs transition-all active:scale-95"
+                                            title="Select text (or place cursor on a line) and click to toggle Bold (Ctrl+B)"
+                                        >
+                                            <Bold className="w-3.5 h-3.5" />
+                                            <span>Negrita</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={handleAutoBoldTitles}
+                                            className="bg-white hover:bg-cyan-600 hover:text-white text-slate-700 border border-slate-200 px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold flex items-center gap-1 shadow-xs transition-all active:scale-95"
+                                            title="Automatically mark all section titles & headings in Bold for PDF"
+                                        >
+                                            <Heading className="w-3.5 h-3.5 text-cyan-600" />
+                                            <span>Negrita Títulos</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setScopePreviewMode(p => !p)}
+                                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold flex items-center gap-1 border transition-all active:scale-95 ${
+                                                scopePreviewMode
+                                                    ? 'bg-[#0a192f] text-cyan-400 border-[#0a192f] shadow-sm'
+                                                    : 'bg-white hover:bg-slate-200/70 text-slate-700 border-slate-200'
+                                            }`}
+                                            title="Preview Bold formatting & tap any line to toggle Bold!"
+                                        >
+                                            {scopePreviewMode ? <Edit3 className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5 text-slate-500" />}
+                                            <span>{scopePreviewMode ? 'Editar Texto' : 'Vista Previa'}</span>
+                                        </button>
+                                    </div>
                                     <button
                                         type="button"
                                         onClick={handlePolishScopeWithAI}
                                         disabled={isPolishing || isGenerating}
-                                        className="bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wide flex items-center gap-1 transition-all active:scale-95"
+                                        className="bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-700 border border-indigo-200 px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wide flex items-center gap-1 transition-all active:scale-95"
                                         title="Refine grammar, remove repetition, and ensure zero contradictions with AI"
                                     >
                                         {isPolishing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
-                                        <span>{isPolishing ? 'Polishing...' : 'Polish & Improve Coherence (AI)'}</span>
+                                        <span>{isPolishing ? 'Polishing...' : 'Polish (AI)'}</span>
                                     </button>
                                 </div>
-                                <textarea
-                                    value={scopeOfWork}
-                                    onChange={e => setScopeOfWork(e.target.value)}
-                                    rows={16}
-                                    className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm text-slate-600 outline-none focus:border-cyan-400 resize-none leading-relaxed font-mono shadow-inner"
-                                />
+
+                                {scopePreviewMode ? (
+                                    <div className="w-full bg-white border-2 border-cyan-200 rounded-xl p-4 min-h-[360px] max-h-[460px] overflow-y-auto space-y-1 shadow-inner">
+                                        <p className="text-[10px] font-bold text-cyan-700 bg-cyan-50 border border-cyan-100 rounded-lg px-2.5 py-1.5 mb-3">
+                                            Toca cualquier título o línea abajo para ponerla o quitarla en <strong>NEGRITA</strong> (así saldrá en el PDF).
+                                        </p>
+                                        {(scopeOfWork || '').split('\n').map((line, lIdx) => {
+                                            const trimmed = line.trim();
+                                            if (!trimmed) return <div key={lIdx} className="h-2" />;
+                                            const isBullet = trimmed.startsWith('- ') || trimmed.startsWith('• ');
+                                            const content = isBullet ? trimmed.replace(/^[-•]\s*/, '') : trimmed;
+                                            const isFullBold = content.startsWith('**') && content.endsWith('**') && content.length > 4 && !content.slice(2, -2).includes('**');
+                                            const isAutoHead = !isBullet && TITLE_LINE_REGEX.test(content.replace(/\*\*/g, '').trim());
+                                            const segs = parseInlineBoldSegments(content);
+                                            return (
+                                                <div
+                                                    key={lIdx}
+                                                    onClick={() => handleToggleLineBoldByIndex(lIdx)}
+                                                    className={`cursor-pointer rounded-lg px-2 py-1 transition-colors hover:bg-cyan-50/80 ${
+                                                        isBullet ? 'pl-5 relative text-xs' : 'text-xs'
+                                                    } ${isFullBold || isAutoHead ? 'font-black text-[#0a192f] text-[13px] pt-2' : 'text-slate-600'}`}
+                                                    title="Click to toggle bold on this line"
+                                                >
+                                                    {isBullet && <span className="absolute left-2 text-cyan-600 font-black">•</span>}
+                                                    {isFullBold
+                                                        ? content.slice(2, -2)
+                                                        : segs.map((s, si) => (
+                                                            s.bold
+                                                                ? <strong key={si} className="font-black text-[#0a192f]">{s.text}</strong>
+                                                                : <span key={si}>{s.text}</span>
+                                                        ))}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                ) : (
+                                    <textarea
+                                        ref={scopeTextareaRef}
+                                        value={scopeOfWork}
+                                        onChange={e => setScopeOfWork(e.target.value)}
+                                        onKeyDown={e => {
+                                            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+                                                e.preventDefault();
+                                                handleToggleSelectionBold();
+                                            }
+                                        }}
+                                        rows={16}
+                                        className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm text-slate-600 outline-none focus:border-cyan-400 resize-none leading-relaxed font-mono shadow-inner"
+                                    />
+                                )}
                                 <div>
                                     <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Final Price (Editable)</label>
                                     <input
@@ -3461,10 +3733,41 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                             </div>
                         ) : manualMode ? (
                             <div className="flex flex-col gap-4">
-                                <p className="text-xs text-slate-400 italic">Write your scope of work below. This text will appear exactly as typed in the PDF.</p>
+                                {/* Bold & Title Formatting Toolbar (Manual Mode) */}
+                                <div className="bg-slate-100/90 border border-slate-200 rounded-xl p-2 flex flex-wrap items-center justify-between gap-1.5 -mb-2">
+                                    <div className="flex flex-wrap items-center gap-1">
+                                        <button
+                                            type="button"
+                                            onMouseDown={e => e.preventDefault()}
+                                            onClick={handleToggleSelectionBold}
+                                            className="bg-white hover:bg-slate-900 hover:text-white text-slate-800 border border-slate-200 px-2.5 py-1.5 rounded-lg text-[11px] font-black flex items-center gap-1 shadow-xs transition-all active:scale-95"
+                                            title="Select text (or place cursor on a line) and click to toggle Bold (Ctrl+B)"
+                                        >
+                                            <Bold className="w-3.5 h-3.5" />
+                                            <span>Negrita</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={handleAutoBoldTitles}
+                                            className="bg-white hover:bg-cyan-600 hover:text-white text-slate-700 border border-slate-200 px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold flex items-center gap-1 shadow-xs transition-all active:scale-95"
+                                            title="Automatically mark all section titles & headings in Bold for PDF"
+                                        >
+                                            <Heading className="w-3.5 h-3.5 text-cyan-600" />
+                                            <span>Negrita Títulos</span>
+                                        </button>
+                                    </div>
+                                    <span className="text-[10px] font-bold text-slate-400 px-1">Usa **texto** o botón Negrita (Ctrl+B)</span>
+                                </div>
                                 <textarea
+                                    ref={scopeTextareaRef}
                                     value={scopeOfWork}
                                     onChange={e => setScopeOfWork(e.target.value)}
+                                    onKeyDown={e => {
+                                        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+                                            e.preventDefault();
+                                            handleToggleSelectionBold();
+                                        }
+                                    }}
                                     rows={16}
                                     placeholder={docType === 'contract'
                                         ? (selectedDivision === 'fencing'
