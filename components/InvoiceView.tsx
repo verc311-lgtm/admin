@@ -490,6 +490,417 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
   };
 
   // Filter logic for the invoice ledger
+  const pendingInvoicesList = invoices
+    .filter(inv => {
+      if (inv.status === 'Paid') return false;
+      if (!searchTerm.trim()) return true;
+      return (
+        inv.projectName.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        inv.invoiceNumber.toLowerCase().includes(searchTerm.toLowerCase())
+      );
+    })
+    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+
+  const getDaysPending = (dateStr: string): number => {
+    if (!dateStr) return 0;
+    const d = new Date(dateStr.includes('T') ? dateStr : `${dateStr}T12:00:00`);
+    if (isNaN(d.getTime())) return 0;
+    return Math.max(0, Math.floor((Date.now() - d.getTime()) / (1000 * 60 * 60 * 24)));
+  };
+
+  // Build Executive Pending Receivables Summary PDF (or combined full-invoice pack)
+  const buildPendingReportDoc = (includeFullInvoicePages = false): jsPDF => {
+    const doc = new jsPDF({ orientation: 'portrait', format: 'letter', unit: 'mm' });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const pendingSum = pendingInvoicesList.reduce((s, i) => s + (Number(i.amount) || 0), 0);
+    const todayStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+    const accent: [number, number, number] = isFencingDivision ? [16, 185, 129] : [14, 165, 233];
+
+    // Header Band
+    doc.setFillColor(10, 25, 47);
+    doc.rect(0, 0, pageWidth, 28, 'F');
+    doc.setFillColor(accent[0], accent[1], accent[2]);
+    doc.rect(0, 28, pageWidth, 1.4, 'F');
+
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(15);
+    doc.text(
+      isFencingDivision ? 'COASTAL VA FENCING — PENDING INVOICES' : 'COASTAL VA MARINE CONSTRUCTION — PENDING INVOICES',
+      14,
+      13
+    );
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(accent[0], accent[1], accent[2]);
+    doc.text(
+      isFencingDivision
+        ? '100% FULLY INSURED  •  ACCOUNTS RECEIVABLE LEDGER'
+        : 'VA CLASS A LIC #2705188660  •  100% FULLY LICENSED & INSURED  •  ACCOUNTS RECEIVABLE LEDGER',
+      14,
+      20
+    );
+
+    doc.setTextColor(226, 232, 240);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.text(todayStr, pageWidth - 14, 13, { align: 'right' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.text(`${pendingInvoicesList.length} Pending Invoice(s)`, pageWidth - 14, 20, { align: 'right' });
+
+    // KPI Summary Cards
+    const cardY = 34;
+    const cardH = 19;
+    const gap = 4;
+    const cardW = (pageWidth - 28 - gap * 2) / 3;
+
+    // Card 1: Total Pending Receivables
+    doc.setFillColor(10, 25, 47);
+    doc.roundedRect(14, cardY, cardW, cardH, 2.2, 2.2, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(accent[0], accent[1], accent[2]);
+    doc.text('TOTAL PENDING RECEIVABLES', 18, cardY + 5.5);
+    doc.setFontSize(13.5);
+    doc.setTextColor(255, 255, 255);
+    doc.text(`$${pendingSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, 18, cardY + 14);
+
+    // Card 2: Pending Count
+    const c2X = 14 + cardW + gap;
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(c2X, cardY, cardW, cardH, 2.2, 2.2, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(100, 116, 139);
+    doc.text('PENDING INVOICES COUNT', c2X + 4, cardY + 5.5);
+    doc.setFontSize(13.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`${pendingInvoicesList.length} Invoices`, c2X + 4, cardY + 14);
+
+    // Card 3: Division / Scope
+    const c3X = 14 + (cardW + gap) * 2;
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(c3X, cardY, cardW, cardH, 2.2, 2.2, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7);
+    doc.setTextColor(100, 116, 139);
+    doc.text('REPORT SCOPE', c3X + 4, cardY + 5.5);
+    doc.setFontSize(10.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      currentDivision === 'fencing' ? 'Coastal VA Fencing' : currentDivision === 'all' ? 'All Divisions' : 'Marine Construction',
+      c3X + 4,
+      cardY + 13.5
+    );
+
+    // Itemized Pending Table
+    const rows = pendingInvoicesList.map((inv, idx) => {
+      const proj = projects.find(p => p.id === inv.projectId);
+      const clientLabel = proj?.client || '—';
+      const age = getDaysPending(inv.date);
+      return [
+        String(idx + 1),
+        inv.invoiceNumber,
+        clientLabel,
+        inv.projectName,
+        inv.date || '—',
+        `${age}d`,
+        `$${(Number(inv.amount) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+      ];
+    });
+
+    autoTable(doc, {
+      startY: cardY + cardH + 6,
+      margin: { left: 14, right: 14, bottom: 18 },
+      head: [['#', 'Invoice #', 'Client', 'Project / Site', 'Date', 'Age', 'Amount Due']],
+      body: rows.length > 0 ? rows : [['—', '—', 'No pending invoices found', '—', '—', '—', '$0.00']],
+      foot: [[
+        '',
+        'TOTAL',
+        `${pendingInvoicesList.length} Pending Invoice(s)`,
+        '',
+        '',
+        '',
+        `$${pendingSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+      ]],
+      theme: 'striped',
+      headStyles: { fillColor: [10, 25, 47], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold', cellPadding: 2.6 },
+      bodyStyles: { fontSize: 8, textColor: [30, 41, 59], cellPadding: 2.4 },
+      footStyles: { fillColor: [254, 243, 199], textColor: [120, 53, 15], fontSize: 9, fontStyle: 'bold', cellPadding: 3 },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: 9 },
+        1: { fontStyle: 'bold', cellWidth: 25 },
+        2: { cellWidth: 36 },
+        3: { cellWidth: 'auto' },
+        4: { halign: 'center', cellWidth: 22 },
+        5: { halign: 'center', cellWidth: 13 },
+        6: { halign: 'right', fontStyle: 'bold', cellWidth: 28 }
+      }
+    });
+
+    // Optional Full Individual Invoice Pages (1 full invoice per page)
+    if (includeFullInvoicePages && pendingInvoicesList.length > 0) {
+      pendingInvoicesList.forEach(inv => {
+        doc.addPage('letter', 'portrait');
+        const proj = projects.find(p => p.id === inv.projectId) || { id: inv.projectId, name: inv.projectName, client: 'Valued Client', balance: inv.amount, totalAmount: inv.amount } as Project;
+        const isFenceProj = getProjectDivision(proj) === 'fencing' || isFencingDivision;
+
+        doc.setTextColor(10, 25, 47);
+        doc.setFontSize(24);
+        doc.setFont('helvetica', 'bold');
+        doc.text('COASTAL VA', 20, 24);
+
+        doc.setTextColor(isFenceProj ? 16 : 14, isFenceProj ? 185 : 165, isFenceProj ? 129 : 233);
+        doc.setFontSize(8);
+        doc.text(isFenceProj ? 'FENCING' : 'MARINE CONSTRUCTION', 20, 29);
+
+        doc.setTextColor(148, 163, 184);
+        doc.setFontSize(7.5);
+        doc.text('CHESAPEAKE, VIRGINIA', 20, 36);
+        doc.text(isFenceProj ? '100% FULLY INSURED' : 'VA CLASS A LIC #2705188660', 20, 40);
+
+        doc.setTextColor(226, 232, 240);
+        doc.setFontSize(34);
+        doc.setFont('helvetica', 'bolditalic');
+        doc.text('INVOICE', pageWidth - 20, 26, { align: 'right' });
+
+        doc.setTextColor(148, 163, 184);
+        doc.setFontSize(8);
+        doc.setFont('helvetica', 'bold');
+        doc.text('INVOICE #', pageWidth - 20, 34, { align: 'right' });
+        doc.setTextColor(10, 25, 47);
+        doc.setFontSize(15);
+        doc.setFont('helvetica', 'bolditalic');
+        doc.text(inv.invoiceNumber, pageWidth - 20, 40, { align: 'right' });
+
+        doc.setTextColor(148, 163, 184);
+        doc.setFontSize(8);
+        doc.setFont('helvetica', 'bold');
+        doc.text('DATE', pageWidth - 20, 48, { align: 'right' });
+        doc.setTextColor(51, 65, 85);
+        doc.setFontSize(10);
+        doc.text(inv.date || todayStr, pageWidth - 20, 53, { align: 'right' });
+
+        doc.setFillColor(isFenceProj ? 16 : 14, isFenceProj ? 185 : 165, isFenceProj ? 129 : 233);
+        doc.rect(20, 66, 2, 20, 'F');
+        doc.setTextColor(148, 163, 184);
+        doc.setFontSize(8);
+        doc.text('BILL TO:', 26, 70);
+        doc.setTextColor(10, 25, 47);
+        doc.setFontSize(16);
+        doc.text((proj.client || 'VALUED CLIENT').toUpperCase(), 26, 78);
+        doc.setTextColor(100);
+        doc.setFontSize(9);
+        doc.setFont('helvetica', 'bolditalic');
+        doc.text(`Project: ${inv.projectName}`, 26, 84);
+
+        autoTable(doc, {
+          startY: 96,
+          head: [['STATUS', 'WORK DESCRIPTION & SCOPE DETAILS', 'AMOUNT DUE']],
+          body: [[
+            'PENDING PAYMENT',
+            inv.description || (isFenceProj ? `Fencing services for "${inv.projectName}".` : `Marine construction services for "${inv.projectName}".`),
+            `$${(Number(inv.amount) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+          ]],
+          theme: 'plain',
+          headStyles: { textColor: [148, 163, 184], fontSize: 8, fontStyle: 'bold', cellPadding: { top: 7, bottom: 7, left: 0, right: 0 }, lineColor: [15, 23, 42], lineWidth: { bottom: 1.5 } },
+          bodyStyles: { cellPadding: { top: 12, bottom: 12, left: 0, right: 0 }, fontSize: 9.5, textColor: [71, 85, 105] },
+          columnStyles: {
+            0: { fontStyle: 'bold', textColor: [180, 83, 9], cellWidth: 38 },
+            1: { cellWidth: 'auto' },
+            2: { halign: 'right', fontStyle: 'bolditalic', textColor: [10, 25, 47], cellWidth: 36, fontSize: 15 }
+          },
+          margin: { left: 20, right: 20 }
+        });
+
+        const endY = ((doc as any).lastAutoTable?.finalY || 140) + 12;
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.rect(pageWidth - 85, endY, 65, 22, 'FD');
+        doc.setFontSize(8);
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(isFenceProj ? 16 : 14, isFenceProj ? 185 : 165, isFenceProj ? 129 : 233);
+        doc.text('TOTAL DUE', pageWidth - 80, endY + 8.5);
+        doc.setFontSize(17);
+        doc.setFont('helvetica', 'bolditalic');
+        doc.setTextColor(10, 25, 47);
+        doc.text(`$${(Number(inv.amount) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, pageWidth - 25, endY + 16.5, { align: 'right' });
+      });
+    }
+
+    // Footer & Page Numbers across all pages
+    const totalPages = doc.getNumberOfPages();
+    for (let p = 1; p <= totalPages; p++) {
+      doc.setPage(p);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.2);
+      doc.setTextColor(148, 163, 184);
+      doc.text(
+        isFencingDivision
+          ? `Coastal VA Fencing  •  100% Fully Insured  •  Page ${p} of ${totalPages}`
+          : `Coastal VA Marine Construction  •  VA Class A Lic #2705188660  •  Page ${p} of ${totalPages}`,
+        pageWidth / 2,
+        pageHeight - 8,
+        { align: 'center' }
+      );
+    }
+
+    return doc;
+  };
+
+  // Direct Print Pending Invoices Report (clean print dialog with automatic PDF fallback)
+  const handlePrintPendingReport = () => {
+    if (pendingInvoicesList.length === 0) {
+      alert('No pending invoices to print.');
+      return;
+    }
+    const pendingSum = pendingInvoicesList.reduce((s, i) => s + (Number(i.amount) || 0), 0);
+    const todayStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+    const brandTitle = isFencingDivision ? 'COASTAL VA FENCING' : 'COASTAL VA MARINE CONSTRUCTION';
+    const brandSub = isFencingDivision
+      ? '100% FULLY INSURED • PENDING ACCOUNTS RECEIVABLE'
+      : 'VA CLASS A LIC #2705188660 • 100% FULLY LICENSED & INSURED • PENDING ACCOUNTS RECEIVABLE';
+    const accentHex = isFencingDivision ? '#10b981' : '#0ea5e9';
+
+    const tableRowsHtml = pendingInvoicesList
+      .map((inv, idx) => {
+        const proj = projects.find(p => p.id === inv.projectId);
+        const age = getDaysPending(inv.date);
+        return `
+          <tr>
+            <td style="text-align:center;color:#64748b;">${idx + 1}</td>
+            <td style="font-weight:800;color:#0a192f;">${inv.invoiceNumber}</td>
+            <td style="font-weight:600;color:#1e293b;">${proj?.client || '—'}</td>
+            <td style="color:#334155;">${inv.projectName}</td>
+            <td style="text-align:center;color:#475569;">${inv.date || '—'}</td>
+            <td style="text-align:center;color:${age > 30 ? '#dc2626' : '#64748b'};font-weight:${age > 30 ? '800' : '600'};">${age}d</td>
+            <td style="text-align:right;font-weight:800;color:#0a192f;">$${(Number(inv.amount) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const printWin = window.open('', '_blank', 'width=960,height=780');
+    if (!printWin) {
+      // Fallback if browser blocks popups -> download PDF directly
+      const doc = buildPendingReportDoc(false);
+      doc.save(`Pending_Invoices_Report_${new Date().toISOString().split('T')[0]}.pdf`);
+      return;
+    }
+
+    printWin.document.write(`
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <title>Pending Invoices Report - ${todayStr}</title>
+          <style>
+            * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+            body { margin: 0; padding: 24px; color: #0f172a; background: #fff; }
+            .header { background: #0a192f; color: #fff; padding: 20px 24px; border-bottom: 4px solid ${accentHex}; border-radius: 10px 10px 0 0; display: flex; justify-content: space-between; align-items: center; }
+            .header h1 { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
+            .header p { margin: 4px 0 0; font-size: 10px; color: ${accentHex}; font-weight: 700; letter-spacing: 0.08em; }
+            .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0 20px; }
+            .kpi { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; background: #f8fafc; }
+            .kpi.dark { background: #0a192f; color: #fff; border-color: #0a192f; }
+            .kpi label { display: block; font-size: 9px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: #64748b; }
+            .kpi.dark label { color: ${accentHex}; }
+            .kpi .val { font-size: 20px; font-weight: 900; margin-top: 4px; }
+            table { width: 100%; border-collapse: collapse; font-size: 12px; }
+            th { background: #0a192f; color: #fff; padding: 10px 8px; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+            td { padding: 9px 8px; border-bottom: 1px solid #e2e8f0; }
+            tr:nth-child(even) td { background: #f8fafc; }
+            tfoot td { background: #fef3c7 !important; color: #78350f !important; font-weight: 900; font-size: 13px; border-top: 2px solid #f59e0b; padding: 12px 8px; }
+            .footer { text-align: center; margin-top: 24px; font-size: 10px; color: #94a3b8; }
+            @media print {
+              body { padding: 0; }
+              .no-print { display: none !important; }
+              * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+            }
+          </style>
+        </head>
+        <body>
+          <div class="header">
+            <div>
+              <h1>${brandTitle} — PENDING INVOICES</h1>
+              <p>${brandSub}</p>
+            </div>
+            <div style="text-align:right;font-size:11px;">
+              <div style="font-weight:800;">${todayStr}</div>
+              <div style="color:#cbd5e1;margin-top:2px;">${pendingInvoicesList.length} Pending Invoice(s)</div>
+            </div>
+          </div>
+          <div class="kpis">
+            <div class="kpi dark">
+              <label>Total Pending Receivables</label>
+              <div class="val">$${pendingSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+            </div>
+            <div class="kpi">
+              <label>Pending Invoices</label>
+              <div class="val">${pendingInvoicesList.length}</div>
+            </div>
+            <div class="kpi">
+              <label>Division</label>
+              <div class="val" style="font-size:15px;">${currentDivision === 'fencing' ? 'Coastal VA Fencing' : currentDivision === 'all' ? 'All Divisions' : 'Marine Construction'}</div>
+            </div>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th style="text-align:center;width:32px;">#</th>
+                <th>Invoice #</th>
+                <th>Client</th>
+                <th>Project / Site</th>
+                <th style="text-align:center;">Date</th>
+                <th style="text-align:center;">Age</th>
+                <th style="text-align:right;">Amount Due</th>
+              </tr>
+            </thead>
+            <tbody>${tableRowsHtml}</tbody>
+            <tfoot>
+              <tr>
+                <td colspan="6">TOTAL PENDING RECEIVABLES (${pendingInvoicesList.length} INVOICES)</td>
+                <td style="text-align:right;">$${pendingSum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              </tr>
+            </tfoot>
+          </table>
+          <div class="footer">${brandTitle} • Generated ${todayStr}</div>
+          <script>window.onload = function() { setTimeout(function() { window.print(); }, 250); };</script>
+        </body>
+      </html>
+    `);
+    printWin.document.close();
+  };
+
+  const handleExportPendingPDF = (includeFullInvoices = false) => {
+    if (pendingInvoicesList.length === 0) {
+      alert('No pending invoices to export.');
+      return;
+    }
+    setIsGeneratingPDF(true);
+    setTimeout(() => {
+      try {
+        const doc = buildPendingReportDoc(includeFullInvoices);
+        const dateTag = new Date().toISOString().split('T')[0];
+        const prefix = isFencingDivision ? 'CoastalVA_Fencing' : 'CoastalVA_Marine';
+        doc.save(
+          includeFullInvoices
+            ? `${prefix}_All_Pending_Invoices_Pack_${dateTag}.pdf`
+            : `${prefix}_Pending_Invoices_Report_${dateTag}.pdf`
+        );
+      } catch (err) {
+        console.error('Error generating pending report PDF:', err);
+        alert('Error generating Pending Invoices PDF.');
+      } finally {
+        setIsGeneratingPDF(false);
+      }
+    }, 30);
+  };
+
   const filteredInvoices = invoices.filter(inv => {
     const matchesSearch = inv.projectName.toLowerCase().includes(searchTerm.toLowerCase()) ||
       inv.invoiceNumber.toLowerCase().includes(searchTerm.toLowerCase());
@@ -506,12 +917,49 @@ const InvoiceView: React.FC<InvoiceViewProps> = ({ projects, invoices, initialIn
     return (
       <div className="space-y-8 animate-in fade-in duration-500">
         <div className="bg-white p-5 md:p-8 rounded-[2rem] md:rounded-[2.5rem] shadow-sm border border-slate-100 flex flex-col gap-4">
-          <div className="flex items-center gap-5">
-            <div className="bg-blue-50 p-4 rounded-2xl text-blue-600"><FileText className="w-8 h-8" /></div>
-            <div>
-              <h2 className="text-2xl font-black text-[#0a192f] uppercase tracking-tighter leading-none italic">Invoices Ledger</h2>
-              <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest mt-1">Pending Receivables: <span className="text-amber-600 font-black">${pendingTotal.toLocaleString()}</span></p>
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-center gap-5">
+              <div className="bg-blue-50 p-4 rounded-2xl text-blue-600"><FileText className="w-8 h-8" /></div>
+              <div>
+                <h2 className="text-2xl font-black text-[#0a192f] uppercase tracking-tighter leading-none italic">Invoices Ledger</h2>
+                <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest mt-1">Pending Receivables: <span className="text-amber-600 font-black">${pendingTotal.toLocaleString()}</span></p>
+              </div>
             </div>
+
+            {/* Print / Export All Pending Invoices Controls */}
+            {pendingInvoicesList.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePrintPendingReport}
+                  className="bg-[#0a192f] hover:bg-slate-800 active:scale-95 text-white px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-2 shadow-md transition-all cursor-pointer"
+                  title="Print complete Pending Invoices summary list"
+                >
+                  <Printer className="w-4 h-4 text-cyan-400" />
+                  <span>Print Pending ({pendingInvoicesList.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportPendingPDF(false)}
+                  disabled={isGeneratingPDF}
+                  className="bg-amber-50 hover:bg-amber-100 active:scale-95 disabled:opacity-50 text-amber-800 border border-amber-200 px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5 transition-all cursor-pointer"
+                  title="Download Pending Invoices Summary Report as PDF"
+                >
+                  {isGeneratingPDF ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileDown className="w-3.5 h-3.5 text-amber-600" />}
+                  <span>Pending List PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportPendingPDF(true)}
+                  disabled={isGeneratingPDF}
+                  className="bg-cyan-50 hover:bg-cyan-100 active:scale-95 disabled:opacity-50 text-cyan-800 border border-cyan-200 px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5 transition-all cursor-pointer"
+                  title="Download 1 combined PDF with summary + every single pending invoice on its own full page"
+                >
+                  <FileText className="w-3.5 h-3.5 text-cyan-600" />
+                  <span>All Full Invoices PDF</span>
+                </button>
+              </div>
+            )}
           </div>
           <div className="flex bg-slate-100 p-1.5 rounded-2xl self-start">
             {(['Pending', 'Paid', 'All'] as const).map(tab => (
