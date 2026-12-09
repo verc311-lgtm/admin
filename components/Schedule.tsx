@@ -24,6 +24,14 @@ import {
     loadPhotosWebhookUrlFromCloud,
     savePhotosWebhookUrlToCloud
 } from '../utils/mediaStorage';
+import {
+    isGoogleAppsScriptUrl,
+    extractDriveFolderId,
+    callDriveBridge,
+    testDriveBridgeConnection,
+    applyDriveSyncResults,
+    GOOGLE_APPS_SCRIPT_SOURCE
+} from '../utils/googleDriveBridge';
 
 const FenceSketchModal = lazy(() => import('./FenceSketchModal'));
 const QuoteGenerator = lazy(() => import('./QuoteGenerator'));
@@ -230,6 +238,7 @@ interface ProjectPMData {
     }[];
     
     files?: ProjectFileItem[];
+    driveFolderId?: string;
     driveFolderUrl?: string;
     
     activityHistory?: {
@@ -450,6 +459,9 @@ const Schedule: React.FC<ScheduleProps> = ({
     const cameraInputRef = useRef<HTMLInputElement>(null);
     const [isUploadingFiles, setIsUploadingFiles] = useState(false);
     const [uploadProgressText, setUploadProgressText] = useState('');
+    const [isSyncingDrive, setIsSyncingDrive] = useState(false);
+    const [driveTestState, setDriveTestState] = useState<{ status: 'idle' | 'testing' | 'ok' | 'error'; message: string; folderUrl?: string }>({ status: 'idle', message: '' });
+    const [copiedAppsScript, setCopiedAppsScript] = useState(false);
     const [lightboxState, setLightboxState] = useState<{ items: ProjectFileItem[]; index: number } | null>(null);
     const [editingDriveLink, setEditingDriveLink] = useState(false);
     const [driveLinkInput, setDriveLinkInput] = useState('');
@@ -830,8 +842,7 @@ const Schedule: React.FC<ScheduleProps> = ({
             if (onCreatePMProject) {
                 const savedId = (await onCreatePMProject(dbProject)) || nextId;
 
-                // Trigger Webhook to Make/Zapier in the background automatically on lead creation ONLY ONCE
-                // Includes public CDN URLs of all captured photos so Make.com can immediately upload them into the new Google Drive folder!
+                // Trigger Direct Google Apps Script Bridge (or legacy Make/Zapier webhook) ONLY ONCE on lead creation
                 if (zapierWebhookUrl && !sentLeadWebhooksRef.current.has(savedId)) {
                     sentLeadWebhooksRef.current.add(savedId);
                     const payload = {
@@ -852,6 +863,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                         notes: newLeadForm.notes,
                         photoCount: uploadedLeadFiles.length,
                         photos: uploadedLeadFiles.map((f, idx) => ({
+                            id: f.id,
                             index: idx + 1,
                             name: f.name,
                             url: f.url,
@@ -863,25 +875,21 @@ const Schedule: React.FC<ScheduleProps> = ({
                         triggeredAt: new Date().toISOString()
                     };
 
-                    fetch(zapierWebhookUrl, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(payload)
-                    }).then(async (resp) => {
-                        console.log(`Make Webhook fired successfully (${uploadedLeadFiles.length} photo URLs included)`);
-                        // Bonus: If Make.com scenario has a "Webhook Response" returning { driveFolderUrl }, save it automatically!
-                        try {
-                            const text = await resp.text();
-                            if (text && text.trim().startsWith('{')) {
-                                const json = JSON.parse(text);
-                                const returnedUrl = json.driveFolderUrl || json.folderUrl || json.webViewLink;
-                                if (returnedUrl && typeof returnedUrl === 'string' && onUpdateProjectPM) {
-                                    const updatedPM = { ...loggedPM, driveFolderUrl: returnedUrl };
-                                    await onUpdateProjectPM(savedId, 'NEW LEAD', JSON.stringify(updatedPM));
-                                }
+                    callDriveBridge(zapierWebhookUrl, payload)
+                        .then(async (bridgeResp) => {
+                            if (bridgeResp.ok && onUpdateProjectPM && (bridgeResp.driveFolderUrl || bridgeResp.driveFolderId || (bridgeResp.uploadedFiles && bridgeResp.uploadedFiles.length > 0))) {
+                                const updatedFiles = applyDriveSyncResults(loggedPM.files || [], uploadedLeadFiles, bridgeResp);
+                                const updatedPM: ProjectPMData = {
+                                    ...loggedPM,
+                                    driveFolderId: bridgeResp.driveFolderId || loggedPM.driveFolderId,
+                                    driveFolderUrl: bridgeResp.driveFolderUrl || loggedPM.driveFolderUrl,
+                                    files: updatedFiles
+                                };
+                                await onUpdateProjectPM(savedId, 'NEW LEAD', JSON.stringify(updatedPM));
+                                console.log('Google Drive folder & photos synced:', bridgeResp.driveFolderUrl);
                             }
-                        } catch {}
-                    }).catch(err => console.error('Make Webhook error:', err));
+                        })
+                        .catch(err => console.error('Google Drive Bridge error:', err));
                 }
 
                 // Only clear modal, photos & sketch draft AFTER confirmed save in Supabase!
@@ -1736,13 +1744,17 @@ const Schedule: React.FC<ScheduleProps> = ({
         setUploadProgressText(`Uploading ${selectedFiles.length} file(s)...`);
 
         try {
+            const directDriveEndpoint = isGoogleAppsScriptUrl(zapierWebhookUrl)
+                ? zapierWebhookUrl
+                : (photosWebhookUrl || '');
+
             const uploadedItems: ProjectFileItem[] = [];
             for (let i = 0; i < selectedFiles.length; i++) {
                 setUploadProgressText(`Uploading ${i + 1} / ${selectedFiles.length}...`);
                 const uploaded = await uploadProjectFile(selectedProject.id, targetFolder, selectedFiles[i]);
                 uploadedItems.push({
                     ...uploaded,
-                    syncedToDrive: Boolean(photosWebhookUrl)
+                    syncedToDrive: false
                 });
             }
 
@@ -1755,22 +1767,23 @@ const Schedule: React.FC<ScheduleProps> = ({
 
             await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
 
-            // If user configured an Additional Photos Make.com Webhook, push new files to Google Drive automatically!
-            if (photosWebhookUrl && uploadedItems.length > 0) {
-                fetch(photosWebhookUrl, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        action: 'UPLOAD_PHOTOS',
+            // Push directly to Google Drive via Apps Script Bridge (1 URL does everything!) or legacy Make photos webhook
+            if (directDriveEndpoint && uploadedItems.length > 0) {
+                setUploadProgressText('Syncing to Google Drive...');
+                try {
+                    const bridgeResp = await callDriveBridge(directDriveEndpoint, {
+                        action: 'UPLOAD_FILES',
                         event: 'files_uploaded',
                         folderName: pm.address || selectedProject.client,
                         projectId: selectedProject.id,
                         customerName: selectedProject.client,
                         address: pm.address || selectedProject.name,
+                        driveFolderId: pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl) || '',
                         driveFolderUrl: pm.driveFolderUrl || '',
                         folder: targetFolder,
                         photoCount: uploadedItems.length,
                         photos: uploadedItems.map((f, idx) => ({
+                            id: f.id,
                             index: idx + 1,
                             name: f.name,
                             url: f.url,
@@ -1780,8 +1793,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                         })),
                         photoUrls: uploadedItems.map(f => f.url),
                         triggeredAt: new Date().toISOString()
-                    })
-                }).catch(err => console.error('Make Photos Sync Webhook error:', err));
+                    });
+
+                    if (bridgeResp.ok) {
+                        pm.files = applyDriveSyncResults(pm.files || [], uploadedItems, bridgeResp);
+                        if (bridgeResp.driveFolderId) pm.driveFolderId = bridgeResp.driveFolderId;
+                        if (bridgeResp.driveFolderUrl) pm.driveFolderUrl = bridgeResp.driveFolderUrl;
+                        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
+                    }
+                } catch (syncErr) {
+                    console.error('Google Drive sync warning (files still saved in Cloud):', syncErr);
+                }
             }
         } catch (err: any) {
             console.error('Error uploading project files:', err);
@@ -1805,6 +1827,13 @@ const Schedule: React.FC<ScheduleProps> = ({
         if (fileItem.storagePath) {
             deleteProjectFileFromStorage(fileItem.storagePath);
         }
+        // Also move to Trash in Google Drive if connected via Direct Google Apps Script Bridge
+        if (fileItem.driveFileId && isGoogleAppsScriptUrl(zapierWebhookUrl)) {
+            callDriveBridge(zapierWebhookUrl, {
+                action: 'DELETE_FILE',
+                driveFileId: fileItem.driveFileId
+            }).catch(() => {});
+        }
         // Close or advance lightbox if open
         setLightboxState(prev => {
             if (!prev) return null;
@@ -1814,11 +1843,91 @@ const Schedule: React.FC<ScheduleProps> = ({
         });
     };
 
+    const handleSyncProjectToDrive = async () => {
+        if (!selectedProject) return;
+        if (!isGoogleAppsScriptUrl(zapierWebhookUrl)) {
+            setShowSettings(true);
+            alert('Configura primero tu URL de Google Apps Script en "⚙️ Google Drive" para sincronizar directamente sin Make.com.');
+            return;
+        }
+        setIsSyncingDrive(true);
+        try {
+            let pm = getPMData(selectedProject);
+            const unsynced = (pm.files || []).filter(f => !f.syncedToDrive && f.url && f.url !== '#');
+            const bridgeResp = await callDriveBridge(zapierWebhookUrl, {
+                action: 'UPLOAD_FILES',
+                folderName: pm.address || selectedProject.client,
+                projectId: selectedProject.id,
+                customerName: selectedProject.client,
+                address: pm.address || selectedProject.name,
+                driveFolderId: pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl) || '',
+                driveFolderUrl: pm.driveFolderUrl || '',
+                folder: 'Photos & Videos',
+                photoCount: unsynced.length,
+                photos: unsynced.map((f, idx) => ({
+                    id: f.id,
+                    index: idx + 1,
+                    name: f.name,
+                    url: f.url,
+                    folder: f.folder,
+                    size: f.size,
+                    mimeType: f.mimeType || 'image/jpeg'
+                }))
+            });
+
+            if (bridgeResp.ok) {
+                if (bridgeResp.driveFolderId) pm.driveFolderId = bridgeResp.driveFolderId;
+                if (bridgeResp.driveFolderUrl) pm.driveFolderUrl = bridgeResp.driveFolderUrl;
+                if (unsynced.length > 0) {
+                    pm.files = applyDriveSyncResults(pm.files || [], unsynced, bridgeResp);
+                }
+                pm = logActivity(pm, `Synced project folder & ${bridgeResp.uploadedCount || 0} file(s) directly to Google Drive`);
+                await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
+                alert(`✓ Sincronizado en Google Drive (${bridgeResp.uploadedCount || 0} archivo(s) nuevos).`);
+            } else {
+                alert(`Error al sincronizar con Google Drive: ${bridgeResp.error || 'Verifica la URL del Apps Script.'}`);
+            }
+        } catch (err: any) {
+            alert(`Error de conexión con Google Drive: ${err?.message || 'Intenta nuevamente.'}`);
+        } finally {
+            setIsSyncingDrive(false);
+        }
+    };
+
+    const handleTestDriveBridge = async () => {
+        if (!zapierWebhookUrl.trim()) {
+            setDriveTestState({ status: 'error', message: 'Pega primero tu URL de Google Apps Script (/exec).' });
+            return;
+        }
+        setDriveTestState({ status: 'testing', message: 'Probando conexión con tu Google Drive...' });
+        try {
+            const res = await testDriveBridgeConnection(zapierWebhookUrl);
+            if (res.ok) {
+                setDriveTestState({
+                    status: 'ok',
+                    message: `Conectado directo a Google Drive: "${res.rootFolderName || 'Coastal VA Projects'}"`,
+                    folderUrl: res.rootFolderUrl
+                });
+            } else {
+                setDriveTestState({
+                    status: 'error',
+                    message: res.error || 'No se pudo conectar. Revisa que el Web App esté publicado con acceso "Anyone".'
+                });
+            }
+        } catch (err: any) {
+            setDriveTestState({
+                status: 'error',
+                message: err?.message || 'Error de red al probar Google Apps Script.'
+            });
+        }
+    };
+
     const handleSaveDriveFolderUrl = async () => {
         if (!selectedProject) return;
         let pm = getPMData(selectedProject);
         const trimmed = driveLinkInput.trim();
         pm.driveFolderUrl = trimmed || undefined;
+        pm.driveFolderId = extractDriveFolderId(trimmed) || pm.driveFolderId;
         pm = logActivity(pm, trimmed ? 'Linked Google Drive project folder' : 'Cleared Google Drive folder link');
         await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
         setEditingDriveLink(false);
@@ -2232,7 +2341,8 @@ const Schedule: React.FC<ScheduleProps> = ({
                             onClick={() => setShowSettings(!showSettings)} 
                             className="bg-slate-800 hover:bg-slate-700 text-white px-4 py-2.5 rounded-xl font-bold text-xs tracking-wide border border-slate-750 transition-all flex items-center gap-1.5"
                         >
-                            ⚙️ Webhook Settings
+                            <span className={`w-2 h-2 rounded-full ${isGoogleAppsScriptUrl(zapierWebhookUrl) ? 'bg-emerald-400' : (zapierWebhookUrl ? 'bg-amber-400' : 'bg-slate-500')}`} />
+                            ⚙️ Google Drive
                         </button>
                         <button 
                             onClick={() => setNewLeadModal(true)} 
@@ -2244,96 +2354,118 @@ const Schedule: React.FC<ScheduleProps> = ({
                 </div>
             </div>
 
-            {/* ── WEBHOOK SETTINGS PANEL ── */}
+            {/* ── GOOGLE DRIVE DIRECT SETTINGS PANEL (Google Apps Script — No Make.com Needed!) ── */}
             {showSettings && (
                 <div className="bg-[#0a192f] border border-cyan-500/30 rounded-2xl p-5 text-white space-y-4 shadow-xl">
                     <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-3">
                         <div>
-                            <h4 className="font-extrabold text-xs text-cyan-400 uppercase tracking-wider">Make.com & Google Drive Automation Settings</h4>
-                            <p className="text-[10px] text-slate-400 mt-0.5">
-                                Photos are stored in fast Cloud CDN for instant in-app viewing AND sent via Webhook URLs so Make.com saves them directly into Google Drive.
+                            <h4 className="font-extrabold text-xs text-cyan-400 uppercase tracking-wider flex items-center gap-2">
+                                Google Drive Direct Sync (Sin Make.com — Gratis)
+                            </h4>
+                            <p className="text-[11px] text-slate-300 mt-0.5">
+                                1 sola URL de <strong>Google Apps Script</strong> crea carpetas, sube fotos del lead y sube fotos futuras directo a tu Google Drive (sin límites ni login en iPad).
                             </p>
                         </div>
-                        <span className="text-[10px] text-emerald-300 font-black bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 rounded-full">Cloud + Drive Sync</span>
+                        <span className={`text-[10px] font-black px-2.5 py-1 rounded-full border ${
+                            isGoogleAppsScriptUrl(zapierWebhookUrl)
+                                ? 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30'
+                                : zapierWebhookUrl
+                                    ? 'text-amber-300 bg-amber-500/15 border-amber-500/30'
+                                    : 'text-slate-300 bg-slate-800 border-slate-700'
+                        }`}>
+                            {isGoogleAppsScriptUrl(zapierWebhookUrl)
+                                ? '✓ Direct Google Drive Active'
+                                : zapierWebhookUrl
+                                    ? 'Legacy Webhook (Replace with Apps Script)'
+                                    : 'Not Connected'}
+                        </span>
                     </div>
 
-                    {/* 1. Lead Creation + Initial Photos Webhook */}
-                    <div className="space-y-1.5">
-                        <div className="flex items-center justify-between">
-                            <label className="text-[11px] font-black text-white uppercase tracking-wide">
-                                1. New Lead + Initial Photos Webhook (Creates Drive Folder)
-                            </label>
-                            <span className="text-[9px] text-cyan-300 font-bold">Sends folderName + photos[]</span>
-                        </div>
-                        <p className="text-[10px] text-slate-400">
-                            Fires <strong>strictly once</strong> when creating a new lead. Includes <code className="text-cyan-300">photos[]</code> (name + public URL) so Make.com can immediately upload all initial site photos into the new Drive folder.
-                        </p>
-                        <div className="flex gap-2">
+                    {/* Direct Google Apps Script URL Input + Test + Copy Script */}
+                    <div className="space-y-2">
+                        <label className="text-[11px] font-black text-white uppercase tracking-wide block">
+                            Google Apps Script Web App URL (/exec)
+                        </label>
+                        <div className="flex flex-wrap gap-2">
                             <input 
                                 type="text" 
-                                placeholder="https://hook.us2.make.com/..." 
+                                placeholder="https://script.google.com/macros/s/AKfycb.../exec" 
                                 value={zapierWebhookUrl}
                                 onChange={(e) => {
                                     setZapierWebhookUrl(e.target.value);
+                                    setDriveTestState({ status: 'idle', message: '' });
                                     localStorage.setItem('zapier_webhook_url', e.target.value);
                                     if (onUpdateWebhookUrl) onUpdateWebhookUrl(e.target.value);
                                 }}
-                                className="flex-grow bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400 font-bold"
+                                className="flex-1 min-w-[260px] bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-xs text-slate-100 outline-none focus:border-cyan-400 font-bold"
                             />
+                            <button
+                                type="button"
+                                disabled={driveTestState.status === 'testing'}
+                                onClick={handleTestDriveBridge}
+                                className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm"
+                            >
+                                {driveTestState.status === 'testing' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                                Test Connection
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    navigator.clipboard?.writeText(GOOGLE_APPS_SCRIPT_SOURCE);
+                                    setCopiedAppsScript(true);
+                                    setTimeout(() => setCopiedAppsScript(false), 2500);
+                                }}
+                                className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5"
+                            >
+                                {copiedAppsScript ? <Check className="w-3.5 h-3.5" /> : <FileText className="w-3.5 h-3.5" />}
+                                {copiedAppsScript ? 'Script Copied!' : 'Copy Script Code'}
+                            </button>
                             {zapierWebhookUrl && (
                                 <button 
+                                    type="button"
                                     onClick={() => {
                                         setZapierWebhookUrl('');
+                                        setDriveTestState({ status: 'idle', message: '' });
                                         localStorage.removeItem('zapier_webhook_url');
                                         if (onUpdateWebhookUrl) onUpdateWebhookUrl('');
                                     }}
-                                    className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 px-3 rounded-xl text-xs font-bold"
+                                    className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 px-3 py-2.5 rounded-xl text-xs font-bold"
                                 >
                                     Clear
                                 </button>
                             )}
                         </div>
-                        {zapierWebhookUrl && (
-                            <div className="text-[10px] text-emerald-400 font-bold">
-                                ✓ Active — New leads create Drive folder + send captured photos automatically.
+
+                        {driveTestState.status !== 'idle' && (
+                            <div className={`text-xs font-bold px-3.5 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                                driveTestState.status === 'ok'
+                                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                                    : driveTestState.status === 'error'
+                                        ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                                        : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-200'
+                            }`}>
+                                <span>{driveTestState.status === 'ok' ? '✓ ' : ''}{driveTestState.message}</span>
+                                {driveTestState.folderUrl && (
+                                    <a
+                                        href={driveTestState.folderUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="underline text-white font-black flex items-center gap-1"
+                                    >
+                                        <ExternalLink className="w-3.5 h-3.5" /> Abrir Carpeta en Drive
+                                    </a>
+                                )}
                             </div>
                         )}
                     </div>
 
-                    {/* 2. Optional Subsequent Photos Sync Webhook */}
-                    <div className="space-y-1.5 pt-2 border-t border-slate-800">
-                        <div className="flex items-center justify-between">
-                            <label className="text-[11px] font-black text-amber-300 uppercase tracking-wide">
-                                2. Extra Photos Sync Webhook (Optional — For Photos Added Later)
-                            </label>
-                            <span className="text-[9px] text-amber-200 font-bold">action: UPLOAD_PHOTOS</span>
-                        </div>
-                        <p className="text-[10px] text-slate-400">
-                            Optional second Make.com webhook to sync photos uploaded <em>after</em> lead creation (inside Project → Files) to the existing Google Drive folder without creating duplicate folders.
-                        </p>
-                        <div className="flex gap-2">
-                            <input
-                                type="text"
-                                placeholder="https://hook.us2.make.com/... (optional)"
-                                value={photosWebhookUrl}
-                                onChange={(e) => {
-                                    setPhotosWebhookUrl(e.target.value);
-                                    savePhotosWebhookUrlToCloud(e.target.value);
-                                }}
-                                className="flex-grow bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-amber-400 font-bold"
-                            />
-                            {photosWebhookUrl && (
-                                <button
-                                    onClick={() => {
-                                        setPhotosWebhookUrl('');
-                                        savePhotosWebhookUrlToCloud('');
-                                    }}
-                                    className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 px-3 rounded-xl text-xs font-bold"
-                                >
-                                    Clear
-                                </button>
-                            )}
-                        </div>
+                    {/* Quick 4-step Setup Instructions */}
+                    <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 text-[11px] text-slate-300 space-y-1">
+                        <p className="font-black text-cyan-400 uppercase text-[10px] tracking-wider">Instalación en 2 minutos (1 sola vez):</p>
+                        <p>1. Haz clic en <strong>Copy Script Code</strong> arriba y abre <a href="https://script.google.com" target="_blank" rel="noopener noreferrer" className="text-cyan-300 underline font-bold">script.google.com</a> → <strong>New project</strong>.</p>
+                        <p>2. Borra el texto, pega el código y (opcional) pon tu ID de carpeta en <code className="text-cyan-300">ROOT_FOLDER_ID</code> (si lo dejas vacío crea <em>Coastal VA Projects</em>).</p>
+                        <p>3. Clic en <strong>Deploy → New deployment → Web app</strong> → Execute as: <strong>Me</strong> → Who has access: <strong>Anyone</strong> → Autorizar.</p>
+                        <p>4. Pega aquí arriba la <strong>Web app URL</strong> (termina en <code className="text-cyan-300">/exec</code>) y pulsa <strong>Test Connection</strong>.</p>
                     </div>
                 </div>
             )}
@@ -3807,6 +3939,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 </div>
 
                                                 <div className="flex flex-wrap items-center gap-2">
+                                                    {isGoogleAppsScriptUrl(zapierWebhookUrl) && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={isSyncingDrive}
+                                                            onClick={handleSyncProjectToDrive}
+                                                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm"
+                                                        >
+                                                            {isSyncingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                                                            {isSyncingDrive ? 'Syncing Drive...' : 'Sync to Drive'}
+                                                        </button>
+                                                    )}
                                                     {pm.driveFolderUrl ? (
                                                         <>
                                                             <a

@@ -14,6 +14,8 @@ export interface ProjectFileItem {
     size: string;
     date: string;
     syncedToDrive?: boolean;
+    driveFileId?: string;
+    driveFileUrl?: string;
 }
 
 export function formatFileSize(bytes: number): string {
