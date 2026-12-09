@@ -2263,7 +2263,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 {/* ── FLOATING TOP-CENTER CONTEXTUAL INSPECTOR / TOOL OPTIONS BAR ── */}
                 {!presentationMode && (
                     <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 max-w-[94vw] md:max-w-[calc(100vw-110px)]">
-                        <div className="bg-white/92 backdrop-blur-xl border border-slate-200/90 rounded-2xl shadow-lg shadow-slate-900/10 px-3 py-2 flex flex-wrap items-center justify-center gap-2">
+                        <div className="bg-white/95 backdrop-blur-xl border border-slate-200/90 rounded-2xl shadow-lg shadow-slate-900/10 px-3 py-2 flex flex-wrap items-center justify-center gap-2">
                             {/* DRAWING MODE OPTIONS (When nothing selected) */}
                             {!selectedElement && activeTool === 'fence' && (
                                 <>
@@ -2726,7 +2726,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
 
                 {/* ── FLOATING GLASSMORPHIC LEFT TOOL CAPSULE (FITS IPAD PRO WITH ZERO SCROLL!) ── */}
                 {!presentationMode && (
-                    <div className="absolute left-3 top-1/2 -translate-y-1/2 z-30 bg-white/92 backdrop-blur-xl border border-slate-200/90 rounded-3xl shadow-xl shadow-slate-900/12 p-1.5 flex flex-col gap-1">
+                    <div className="absolute left-3 top-1/2 -translate-y-1/2 z-30 bg-white/95 backdrop-blur-xl border border-slate-200/90 rounded-3xl shadow-xl shadow-slate-900/12 p-1.5 flex flex-col gap-1">
                         {[
                             { id: 'select' as ToolType, icon: MousePointer2, label: 'Select' },
                             { id: 'pan' as ToolType, icon: Hand, label: 'Pan' },
@@ -2984,23 +2984,23 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
 
                 {/* ── FLOATING BOTTOM-LEFT PRECISION & HISTORY DOCK (APPLE PENCIL + CAD CONTROLS) ── */}
                 {!presentationMode && (
-                    <div className="absolute bottom-3 left-3 z-30 flex items-center gap-1 bg-slate-900/92 backdrop-blur-xl text-white px-2 py-1.5 rounded-2xl shadow-xl border border-slate-700/80">
+                    <div className="absolute bottom-3 left-3 z-30 flex items-center gap-1.5 bg-[#0a192f] text-white px-2.5 py-1.5 rounded-2xl shadow-2xl border border-slate-700">
                         <button
                             type="button"
                             onClick={() => setApplePencilOnly(p => !p)}
                             className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
-                                applePencilOnly ? 'bg-indigo-500 text-white shadow' : 'hover:bg-white/10 text-slate-300'
+                                applePencilOnly ? 'bg-indigo-600 text-white shadow-md ring-1 ring-indigo-400' : 'bg-slate-800/80 hover:bg-slate-700 text-slate-100'
                             }`}
                             title="Apple Pencil Mode: Stylus draws, fingers pan & zoom (Palm Rejection)"
                         >
-                            {applePencilOnly ? <Lock className="w-3.5 h-3.5" /> : <PenLine className="w-3.5 h-3.5" />}
+                            {applePencilOnly ? <Lock className="w-3.5 h-3.5" /> : <PenLine className="w-3.5 h-3.5 text-indigo-300" />}
                             <span>Pencil</span>
                         </button>
                         <button
                             type="button"
                             onClick={() => setOrthoSnap(o => !o)}
                             className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
-                                orthoSnap ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40' : 'hover:bg-white/10 text-slate-400'
+                                orthoSnap ? 'bg-emerald-600 text-white shadow-md' : 'bg-slate-800/80 hover:bg-slate-700 text-slate-200'
                             }`}
                             title="Auto-snap 90° / 45° Angles"
                         >
@@ -3011,7 +3011,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             type="button"
                             onClick={() => setSnapToGrid(s => !s)}
                             className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
-                                snapToGrid ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40' : 'hover:bg-white/10 text-slate-400'
+                                snapToGrid ? 'bg-emerald-600 text-white shadow-md' : 'bg-slate-800/80 hover:bg-slate-700 text-slate-200'
                             }`}
                             title="Magnetic Corner & Grid Snap"
                         >
@@ -3022,7 +3022,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             type="button"
                             onClick={() => { setChainDraw(c => !c); setLastChainPoint(null); }}
                             className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
-                                chainDraw ? 'bg-cyan-500 text-slate-950 shadow' : 'hover:bg-white/10 text-slate-300'
+                                chainDraw ? 'bg-cyan-500 text-slate-950 shadow-md' : 'bg-slate-800/80 hover:bg-slate-700 text-slate-100'
                             }`}
                             title="Continuous Perimeter Chain Mode"
                         >
@@ -3035,8 +3035,8 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                                 onClick={() => setShowScaleMenu(s => !s)}
                                 className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
                                     showScaleMenu
-                                        ? 'bg-teal-500 text-slate-950 shadow'
-                                        : 'bg-teal-500/25 text-teal-300 border border-teal-400/40 hover:bg-teal-500/35'
+                                        ? 'bg-teal-400 text-slate-950 shadow-md'
+                                        : 'bg-teal-600 hover:bg-teal-500 text-white shadow-md'
                                 }`}
                                 title="Choose Drawing Scale (1:10' up to 1:100' for 100ft–1,280ft lots)"
                             >
@@ -3045,12 +3045,12 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             </button>
 
                             {showScaleMenu && (
-                                <div className="absolute bottom-12 left-0 w-72 bg-slate-900/98 backdrop-blur-xl text-white rounded-2xl shadow-2xl border border-slate-700 p-2.5 space-y-1.5 z-50">
-                                    <div className="flex items-center justify-between px-1.5 pb-1 border-b border-slate-800">
-                                        <span className="text-[10px] font-black uppercase tracking-wider text-teal-400">
+                                <div className="absolute bottom-12 left-0 w-72 bg-[#0a192f] text-white rounded-2xl shadow-2xl border-2 border-teal-500/60 p-2.5 space-y-1.5 z-50">
+                                    <div className="flex items-center justify-between px-1.5 pb-1.5 border-b border-slate-700">
+                                        <span className="text-[10px] font-black uppercase tracking-wider text-teal-300">
                                             Architectural Drawing Scale
                                         </span>
-                                        <button type="button" onClick={() => setShowScaleMenu(false)} className="text-slate-400 hover:text-white">
+                                        <button type="button" onClick={() => setShowScaleMenu(false)} className="text-slate-300 hover:text-white">
                                             <X className="w-3.5 h-3.5" />
                                         </button>
                                     </div>
@@ -3068,18 +3068,18 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                                                 }}
                                                 className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition-all ${
                                                     active
-                                                        ? 'bg-teal-500/25 border border-teal-400/60 text-white'
-                                                        : 'hover:bg-white/10 text-slate-300 border border-transparent'
+                                                        ? 'bg-teal-600 text-white shadow-md'
+                                                        : 'bg-slate-800/80 hover:bg-slate-700 text-slate-100'
                                                 }`}
                                             >
                                                 <div>
                                                     <div className="flex items-center gap-1.5">
-                                                        <span className="font-black text-xs text-teal-300">{cfg.label}</span>
+                                                        <span className={`font-black text-xs ${active ? 'text-white' : 'text-teal-300'}`}>{cfg.label}</span>
                                                         <span className="font-bold text-[11px]">{cfg.name}</span>
                                                     </div>
-                                                    <p className="text-[10px] text-slate-400">{cfg.desc}</p>
+                                                    <p className={`text-[10px] ${active ? 'text-teal-100' : 'text-slate-300'}`}>{cfg.desc}</p>
                                                 </div>
-                                                {active && <Check className="w-4 h-4 text-teal-400 shrink-0" />}
+                                                {active && <Check className="w-4 h-4 text-white shrink-0" />}
                                             </button>
                                         );
                                     })}
@@ -3096,7 +3096,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                                                 pushHistory(next);
                                                 setShowScaleMenu(false);
                                             }}
-                                            className="w-full mt-1 py-1.5 px-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 text-[10px] font-black uppercase tracking-wide flex items-center justify-center gap-1"
+                                            className="w-full mt-1 py-2 px-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[10px] font-black uppercase tracking-wide flex items-center justify-center gap-1 shadow"
                                         >
                                             <RefreshCw className="w-3 h-3" /> Recalculate Drawn Lines to {activeScaleCfg.label}
                                         </button>
@@ -3105,13 +3105,13 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             )}
                         </div>
 
-                        <div className="w-px h-5 bg-slate-700 mx-0.5" />
+                        <div className="w-px h-5 bg-slate-600 mx-0.5" />
 
                         <button
                             type="button"
                             onClick={handleUndo}
                             disabled={historyIndex === 0}
-                            className="w-9 h-9 rounded-xl hover:bg-white/10 disabled:opacity-30 flex items-center justify-center active:scale-90"
+                            className="w-9 h-9 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-white disabled:opacity-35 flex items-center justify-center active:scale-90"
                             title="Undo"
                         >
                             <Undo2 className="w-4 h-4" />
@@ -3120,7 +3120,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             type="button"
                             onClick={handleRedo}
                             disabled={historyIndex >= historyLength - 1}
-                            className="w-9 h-9 rounded-xl hover:bg-white/10 disabled:opacity-30 flex items-center justify-center active:scale-90"
+                            className="w-9 h-9 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-white disabled:opacity-35 flex items-center justify-center active:scale-90"
                             title="Redo"
                         >
                             <Redo2 className="w-4 h-4" />
@@ -3128,7 +3128,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                         <button
                             type="button"
                             onClick={handleClearAll}
-                            className="w-9 h-9 rounded-xl hover:bg-rose-500/25 text-rose-400 flex items-center justify-center active:scale-90"
+                            className="w-9 h-9 rounded-xl bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center active:scale-90 shadow"
                             title="Clear Canvas"
                         >
                             <Eraser className="w-4 h-4" />
@@ -3137,27 +3137,27 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 )}
 
                 {/* ── FLOATING BOTTOM-RIGHT ZOOM, GRID & SATELLITE PHOTO DOCK ── */}
-                <div className="absolute bottom-3 right-3 z-30 flex items-center gap-1 bg-slate-900/92 backdrop-blur-xl text-white px-2 py-1.5 rounded-2xl shadow-xl border border-slate-700/80">
+                <div className="absolute bottom-3 right-3 z-30 flex items-center gap-1.5 bg-[#0a192f] text-white px-2.5 py-1.5 rounded-2xl shadow-2xl border border-slate-700">
                     {!presentationMode && (
                         <>
                             <button
                                 type="button"
                                 onClick={() => bgImage ? setShowBgControls(s => !s) : bgFileInputRef.current?.click()}
                                 className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
-                                    bgImage ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/40' : 'hover:bg-white/10 text-slate-300'
+                                    bgImage ? 'bg-emerald-600 text-white shadow-md' : 'bg-slate-800/80 hover:bg-slate-700 text-slate-100'
                                 }`}
                                 title="Upload Google Maps / Aerial Property Photo Underlay"
                             >
-                                <ImagePlus className="w-3.5 h-3.5" />
+                                <ImagePlus className="w-3.5 h-3.5 text-emerald-400" />
                                 <span className="hidden sm:inline">{bgImage ? 'Map Layer' : 'Map Photo'}</span>
                             </button>
-                            <div className="w-px h-5 bg-slate-700 mx-0.5" />
+                            <div className="w-px h-5 bg-slate-600 mx-0.5" />
                         </>
                     )}
                     <button
                         type="button"
                         onClick={() => handleZoomBy(-0.2)}
-                        className="w-8 h-9 rounded-xl hover:bg-white/10 flex items-center justify-center active:scale-90"
+                        className="w-8 h-9 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-white flex items-center justify-center active:scale-90"
                         title="Zoom Out"
                     >
                         <ZoomOut className="w-4 h-4" />
@@ -3165,7 +3165,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     <button
                         type="button"
                         onClick={handleResetView}
-                        className="px-1.5 h-9 rounded-xl hover:bg-white/10 text-[11px] font-black tabular-nums"
+                        className="px-2 h-9 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-white text-[11px] font-black tabular-nums"
                         title="Reset View"
                     >
                         {Math.round(zoom * 100)}%
@@ -3173,7 +3173,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     <button
                         type="button"
                         onClick={() => handleZoomBy(0.2)}
-                        className="w-8 h-9 rounded-xl hover:bg-white/10 flex items-center justify-center active:scale-90"
+                        className="w-8 h-9 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-white flex items-center justify-center active:scale-90"
                         title="Zoom In"
                     >
                         <ZoomIn className="w-4 h-4" />
@@ -3181,15 +3181,15 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     <button
                         type="button"
                         onClick={handleResetView}
-                        className="w-8 h-9 rounded-xl hover:bg-white/10 flex items-center justify-center active:scale-90"
+                        className="w-8 h-9 rounded-xl bg-slate-800/80 hover:bg-slate-700 text-emerald-400 flex items-center justify-center active:scale-90"
                         title="Fit Canvas"
                     >
-                        <Maximize2 className="w-3.5 h-3.5 text-emerald-400" />
+                        <Maximize2 className="w-3.5 h-3.5" />
                     </button>
                     <button
                         type="button"
                         onClick={() => setShowGrid(g => !g)}
-                        className={`w-8 h-9 rounded-xl flex items-center justify-center active:scale-90 ${showGrid ? 'bg-emerald-500/20 text-emerald-300' : 'hover:bg-white/10 text-slate-400'}`}
+                        className={`w-8 h-9 rounded-xl flex items-center justify-center active:scale-90 ${showGrid ? 'bg-emerald-600 text-white shadow-md' : 'bg-slate-800/80 hover:bg-slate-700 text-slate-200'}`}
                         title="Toggle Blueprint Grid"
                     >
                         <Grid className="w-3.5 h-3.5" />
