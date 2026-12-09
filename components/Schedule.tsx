@@ -6,13 +6,24 @@ import {
     DollarSign, Clock, MapPin, Phone, Mail, Award, ArrowRight,
     Upload, Download, FileUp, PlusCircle, CheckCircle2, AlertCircle,
     UserCheck, ChevronLeft, ChevronRight, Check, Eye, X, Printer, Briefcase, Loader2, Filter,
-    PenTool, ShieldCheck
+    PenTool, ShieldCheck, Camera, Image as ImageIcon, ExternalLink, Link2
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { FenceSketchData } from './FenceSketchModal';
 import type { LinkedProjectContext } from './QuoteGenerator';
 import { SavedProposalFull } from '../utils/savedProposals';
+import {
+    ProjectFileFolder,
+    ProjectFileItem,
+    uploadProjectFile,
+    uploadDataUrlToStorage,
+    deleteProjectFileFromStorage,
+    isImageFileItem,
+    getCachedPhotosWebhookUrl,
+    loadPhotosWebhookUrlFromCloud,
+    savePhotosWebhookUrlToCloud
+} from '../utils/mediaStorage';
 
 const FenceSketchModal = lazy(() => import('./FenceSketchModal'));
 const QuoteGenerator = lazy(() => import('./QuoteGenerator'));
@@ -218,14 +229,8 @@ interface ProjectPMData {
         description?: string;
     }[];
     
-    files?: {
-        id: string;
-        name: string;
-        folder: 'Photos & Videos' | 'proposal' | 'Contract & CO' | 'Invoices';
-        url: string;
-        size: string;
-        date: string;
-    }[];
+    files?: ProjectFileItem[];
+    driveFolderUrl?: string;
     
     activityHistory?: {
         id: string;
@@ -421,12 +426,67 @@ const Schedule: React.FC<ScheduleProps> = ({
 
     // Webhook Settings
     const [zapierWebhookUrl, setZapierWebhookUrl] = useState(() => propWebhookUrl || localStorage.getItem('zapier_webhook_url') || '');
+    const [photosWebhookUrl, setPhotosWebhookUrl] = useState(() => getCachedPhotosWebhookUrl());
 
     React.useEffect(() => {
         if (propWebhookUrl !== undefined) {
             setZapierWebhookUrl(propWebhookUrl);
         }
     }, [propWebhookUrl]);
+
+    React.useEffect(() => {
+        loadPhotosWebhookUrlFromCloud().then((url) => {
+            if (url) setPhotosWebhookUrl(url);
+        });
+    }, []);
+
+    // Lead Modal Photos (Camera + Gallery capture right when creating a lead!)
+    const [newLeadPhotos, setNewLeadPhotos] = useState<{ id: string; file: File; previewUrl: string; name: string }[]>([]);
+    const [leadUploadStatus, setLeadUploadStatus] = useState<string>('');
+    const leadCameraInputRef = useRef<HTMLInputElement>(null);
+    const leadGalleryInputRef = useRef<HTMLInputElement>(null);
+
+    // Project Detail Photo Gallery & Upload States
+    const cameraInputRef = useRef<HTMLInputElement>(null);
+    const [isUploadingFiles, setIsUploadingFiles] = useState(false);
+    const [uploadProgressText, setUploadProgressText] = useState('');
+    const [lightboxState, setLightboxState] = useState<{ items: ProjectFileItem[]; index: number } | null>(null);
+    const [editingDriveLink, setEditingDriveLink] = useState(false);
+    const [driveLinkInput, setDriveLinkInput] = useState('');
+
+    // Keyboard navigation for Fullscreen Photo Lightbox
+    useEffect(() => {
+        if (!lightboxState) return;
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') setLightboxState(null);
+            else if (e.key === 'ArrowRight') {
+                setLightboxState(prev => prev ? { ...prev, index: (prev.index + 1) % prev.items.length } : null);
+            } else if (e.key === 'ArrowLeft') {
+                setLightboxState(prev => prev ? { ...prev, index: (prev.index - 1 + prev.items.length) % prev.items.length } : null);
+            }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [lightboxState]);
+
+    const handleAddLeadPhotos = (fileList: FileList | null) => {
+        if (!fileList || fileList.length === 0) return;
+        const added = Array.from(fileList).map((file) => ({
+            id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            file,
+            previewUrl: URL.createObjectURL(file),
+            name: file.name || `site_photo_${Date.now()}.jpg`
+        }));
+        setNewLeadPhotos(prev => [...prev, ...added]);
+    };
+
+    const handleRemoveLeadPhoto = (id: string) => {
+        setNewLeadPhotos(prev => {
+            const target = prev.find(p => p.id === id);
+            if (target) URL.revokeObjectURL(target.previewUrl);
+            return prev.filter(p => p.id !== id);
+        });
+    };
 
     const [showSettings, setShowSettings] = useState(false);
     const [isCreatingLead, setIsCreatingLead] = useState(false);
@@ -672,6 +732,46 @@ const Schedule: React.FC<ScheduleProps> = ({
             }
 
             const nextId = getNextProjectID();
+
+            // Upload Lead Site Photos (and Fencing Sketch preview if present) to Supabase Storage CDN
+            const uploadedLeadFiles: ProjectFileItem[] = [];
+            if (newLeadPhotos.length > 0) {
+                setLeadUploadStatus(`Uploading ${newLeadPhotos.length} photo(s)...`);
+                const uploadResults = await Promise.allSettled(
+                    newLeadPhotos.map((item) => uploadProjectFile(nextId, 'Photos & Videos', item.file))
+                );
+                uploadResults.forEach((res) => {
+                    if (res.status === 'fulfilled' && res.value) {
+                        uploadedLeadFiles.push({
+                            ...res.value,
+                            syncedToDrive: Boolean(zapierWebhookUrl)
+                        });
+                    } else if (res.status === 'rejected') {
+                        console.error('Lead photo upload failed:', res.reason);
+                    }
+                });
+            }
+
+            // If Fencing CAD Sketch exists, also upload its PNG to Supabase Storage so Make.com can place it in Google Drive!
+            let uploadedSketchFile: ProjectFileItem | null = null;
+            if (isFencingMode && newLeadSketch?.image) {
+                setLeadUploadStatus('Uploading Fencing Sketch...');
+                uploadedSketchFile = await uploadDataUrlToStorage(
+                    nextId,
+                    'Photos & Videos',
+                    `Fence_Sketch_${nextId}.png`,
+                    newLeadSketch.image
+                );
+                if (uploadedSketchFile) {
+                    uploadedLeadFiles.push({
+                        ...uploadedSketchFile,
+                        syncedToDrive: Boolean(zapierWebhookUrl)
+                    });
+                }
+            }
+
+            setLeadUploadStatus('Saving lead...');
+
             const initialPMData: ProjectPMData = {
                 phone: newLeadForm.phone,
                 email: newLeadForm.email,
@@ -684,7 +784,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                 division: isFencingMode ? 'fencing' : 'marine',
                 ...(isFencingMode && newLeadSketch ? {
                     fenceSketch: newLeadSketch.data,
-                    fenceSketchImage: newLeadSketch.image,
+                    fenceSketchImage: uploadedSketchFile?.url || newLeadSketch.image,
                     siteVisit: {
                         measurements: `Sketch Plan: Build ${(newLeadSketch.data.summary.newBuildLF ?? 0) + (newLeadSketch.data.summary.demoAndBuildLF ?? 0) || newLeadSketch.data.summary.totalLF} LF | Demo ${newLeadSketch.data.summary.totalDemoLF || 0} LF | ${newLeadSketch.data.summary.singleGates} Single / ${newLeadSketch.data.summary.doubleGates} Double Gate(s)${newLeadSketch.data.notes ? ` — ${newLeadSketch.data.notes}` : ''}`
                     }
@@ -698,7 +798,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                     reviewCustomerProposal: false,
                     signContract: false
                 },
-                files: [],
+                files: uploadedLeadFiles,
                 dailyLogs: [],
                 changeOrders: [],
                 invoices: [],
@@ -708,7 +808,8 @@ const Schedule: React.FC<ScheduleProps> = ({
             const sketchLogNote = (isFencingMode && newLeadSketch)
                 ? ` with Fencing Sketch (Build ${(newLeadSketch.data.summary.newBuildLF ?? 0) + (newLeadSketch.data.summary.demoAndBuildLF ?? 0) || newLeadSketch.data.summary.totalLF} LF, Demo ${newLeadSketch.data.summary.totalDemoLF || 0} LF, ${newLeadSketch.data.summary.singleGates + newLeadSketch.data.summary.doubleGates} gate(s))`
                 : '';
-            const loggedPM = logActivity(initialPMData, `Lead created with ID ${nextId} assigned to ${newLeadForm.assignedEmployee || 'Unassigned'}${sketchLogNote}`);
+            const photoLogNote = uploadedLeadFiles.length > 0 ? ` + ${uploadedLeadFiles.length} site photo(s)` : '';
+            const loggedPM = logActivity(initialPMData, `Lead created with ID ${nextId} assigned to ${newLeadForm.assignedEmployee || 'Unassigned'}${sketchLogNote}${photoLogNote}`);
             
             const dbProject = {
                 id: nextId,
@@ -730,6 +831,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                 const savedId = (await onCreatePMProject(dbProject)) || nextId;
 
                 // Trigger Webhook to Make/Zapier in the background automatically on lead creation ONLY ONCE
+                // Includes public CDN URLs of all captured photos so Make.com can immediately upload them into the new Google Drive folder!
                 if (zapierWebhookUrl && !sentLeadWebhooksRef.current.has(savedId)) {
                     sentLeadWebhooksRef.current.add(savedId);
                     const payload = {
@@ -742,11 +844,22 @@ const Schedule: React.FC<ScheduleProps> = ({
                         phone: newLeadForm.phone || 'No Phone',
                         email: newLeadForm.email || 'No Email',
                         projectType: finalProjectType,
+                        division: isFencingMode ? 'fencing' : 'marine',
                         previousStage: '',
                         newStage: 'NEW LEAD',
                         amount: 0,
                         assignedEmployee: newLeadForm.assignedEmployee || 'Unassigned',
                         notes: newLeadForm.notes,
+                        photoCount: uploadedLeadFiles.length,
+                        photos: uploadedLeadFiles.map((f, idx) => ({
+                            index: idx + 1,
+                            name: f.name,
+                            url: f.url,
+                            folder: f.folder,
+                            size: f.size,
+                            mimeType: f.mimeType || 'image/jpeg'
+                        })),
+                        photoUrls: uploadedLeadFiles.map(f => f.url),
                         triggeredAt: new Date().toISOString()
                     };
 
@@ -754,11 +867,26 @@ const Schedule: React.FC<ScheduleProps> = ({
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payload)
-                    }).then(() => console.log('Make Webhook fired successfully for single Google Drive folder creation'))
-                      .catch(err => console.error('Make Webhook error:', err));
+                    }).then(async (resp) => {
+                        console.log(`Make Webhook fired successfully (${uploadedLeadFiles.length} photo URLs included)`);
+                        // Bonus: If Make.com scenario has a "Webhook Response" returning { driveFolderUrl }, save it automatically!
+                        try {
+                            const text = await resp.text();
+                            if (text && text.trim().startsWith('{')) {
+                                const json = JSON.parse(text);
+                                const returnedUrl = json.driveFolderUrl || json.folderUrl || json.webViewLink;
+                                if (returnedUrl && typeof returnedUrl === 'string' && onUpdateProjectPM) {
+                                    const updatedPM = { ...loggedPM, driveFolderUrl: returnedUrl };
+                                    await onUpdateProjectPM(savedId, 'NEW LEAD', JSON.stringify(updatedPM));
+                                }
+                            }
+                        } catch {}
+                    }).catch(err => console.error('Make Webhook error:', err));
                 }
 
-                // Only clear modal & sketch draft AFTER confirmed save in Supabase!
+                // Only clear modal, photos & sketch draft AFTER confirmed save in Supabase!
+                newLeadPhotos.forEach(p => URL.revokeObjectURL(p.previewUrl));
+                setNewLeadPhotos([]);
                 setNewLeadModal(false);
                 setShowCustomTypeInput(false);
                 setCustomTypeVal('');
@@ -773,6 +901,7 @@ const Schedule: React.FC<ScheduleProps> = ({
             console.error('Error creating lead (form & sketch preserved):', err);
             // Keep modal open and preserve the user's sketch so nothing is lost!
         } finally {
+            setLeadUploadStatus('');
             setIsCreatingLead(false);
             creatingLeadLockRef.current = false;
         }
@@ -1587,33 +1716,112 @@ const Schedule: React.FC<ScheduleProps> = ({
         alert(`Invoice ${invoiceForm.number} generated!`);
     };
 
-    // Google Drive File Simulation Uploader
-    const triggerFileMockUpload = (folderName: any) => {
+    // Real Cloud Photo & File Uploader (Supabase Storage CDN + optional Make.com Google Drive Sync)
+    const triggerFileMockUpload = (folderName: ProjectFileFolder, useCamera = false) => {
         setUploadTargetFolder(folderName);
-        if (fileInputRef.current) fileInputRef.current.click();
+        if (useCamera && cameraInputRef.current) {
+            cameraInputRef.current.click();
+        } else if (fileInputRef.current) {
+            fileInputRef.current.click();
+        }
     };
 
     const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-        const file = e.target.files?.[0];
-        if (!file || !selectedProject || !uploadTargetFolder) return;
+        const selectedFiles = e.target.files ? Array.from(e.target.files) : [];
+        e.target.value = ''; // Always allow re-picking or taking another photo immediately
+        const targetFolder: ProjectFileFolder = uploadTargetFolder || 'Photos & Videos';
+        if (selectedFiles.length === 0 || !selectedProject) return;
+
+        setIsUploadingFiles(true);
+        setUploadProgressText(`Uploading ${selectedFiles.length} file(s)...`);
+
+        try {
+            const uploadedItems: ProjectFileItem[] = [];
+            for (let i = 0; i < selectedFiles.length; i++) {
+                setUploadProgressText(`Uploading ${i + 1} / ${selectedFiles.length}...`);
+                const uploaded = await uploadProjectFile(selectedProject.id, targetFolder, selectedFiles[i]);
+                uploadedItems.push({
+                    ...uploaded,
+                    syncedToDrive: Boolean(photosWebhookUrl)
+                });
+            }
+
+            let pm = getPMData(selectedProject);
+            pm.files = [...(pm.files || []), ...uploadedItems];
+            pm = logActivity(
+                pm,
+                `Uploaded ${uploadedItems.length} file(s) to '${targetFolder}': ${uploadedItems.map(f => f.name).join(', ')}`
+            );
+
+            await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
+
+            // If user configured an Additional Photos Make.com Webhook, push new files to Google Drive automatically!
+            if (photosWebhookUrl && uploadedItems.length > 0) {
+                fetch(photosWebhookUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        action: 'UPLOAD_PHOTOS',
+                        event: 'files_uploaded',
+                        folderName: pm.address || selectedProject.client,
+                        projectId: selectedProject.id,
+                        customerName: selectedProject.client,
+                        address: pm.address || selectedProject.name,
+                        driveFolderUrl: pm.driveFolderUrl || '',
+                        folder: targetFolder,
+                        photoCount: uploadedItems.length,
+                        photos: uploadedItems.map((f, idx) => ({
+                            index: idx + 1,
+                            name: f.name,
+                            url: f.url,
+                            folder: f.folder,
+                            size: f.size,
+                            mimeType: f.mimeType || 'image/jpeg'
+                        })),
+                        photoUrls: uploadedItems.map(f => f.url),
+                        triggeredAt: new Date().toISOString()
+                    })
+                }).catch(err => console.error('Make Photos Sync Webhook error:', err));
+            }
+        } catch (err: any) {
+            console.error('Error uploading project files:', err);
+            alert(`Upload error: ${err?.message || 'Could not upload file(s). Please try again.'}`);
+        } finally {
+            setIsUploadingFiles(false);
+            setUploadProgressText('');
+            setUploadTargetFolder(null);
+        }
+    };
+
+    const handleDeleteProjectFile = async (fileItem: ProjectFileItem) => {
+        if (!selectedProject) return;
+        if (!window.confirm(`Delete "${fileItem.name}" from this project?`)) return;
 
         let pm = getPMData(selectedProject);
-        const folderSize = `${Math.floor(50 + Math.random() * 900)} KB`;
-        const newFile = {
-            id: Math.random().toString(36).substring(2, 9),
-            name: file.name,
-            folder: uploadTargetFolder,
-            url: '#',
-            size: folderSize,
-            date: new Date().toISOString().split('T')[0]
-        };
-
-        pm.files = [...(pm.files || []), newFile];
-        pm = logActivity(pm, `Uploaded file '${file.name}' to Drive folder '${uploadTargetFolder}'`);
+        pm.files = (pm.files || []).filter(f => f.id !== fileItem.id);
+        pm = logActivity(pm, `Deleted file '${fileItem.name}' from '${fileItem.folder}'`);
 
         await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
-        alert(`File "${file.name}" uploaded to Google Drive folder "${uploadTargetFolder}"!`);
-        setUploadTargetFolder(null);
+        if (fileItem.storagePath) {
+            deleteProjectFileFromStorage(fileItem.storagePath);
+        }
+        // Close or advance lightbox if open
+        setLightboxState(prev => {
+            if (!prev) return null;
+            const remaining = prev.items.filter(i => i.id !== fileItem.id);
+            if (remaining.length === 0) return null;
+            return { items: remaining, index: Math.min(prev.index, remaining.length - 1) };
+        });
+    };
+
+    const handleSaveDriveFolderUrl = async () => {
+        if (!selectedProject) return;
+        let pm = getPMData(selectedProject);
+        const trimmed = driveLinkInput.trim();
+        pm.driveFolderUrl = trimmed || undefined;
+        pm = logActivity(pm, trimmed ? 'Linked Google Drive project folder' : 'Cleared Google Drive folder link');
+        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
+        setEditingDriveLink(false);
     };
 
     // Close Project (PAID / CLOSED)
@@ -1979,12 +2187,22 @@ const Schedule: React.FC<ScheduleProps> = ({
 
     return (
         <div className="space-y-6 pb-12">
-            {/* Hidden Mock File Uploader */}
+            {/* Hidden Cloud File & Camera Uploaders */}
             <input 
                 type="file" 
-                ref={fileInputRef} 
+                ref={fileInputRef}
+                multiple
+                accept="image/*,video/*,application/pdf,.doc,.docx,.xls,.xlsx"
                 className="hidden" 
                 onChange={handleFileChange} 
+            />
+            <input
+                type="file"
+                ref={cameraInputRef}
+                accept="image/*"
+                capture="environment"
+                className="hidden"
+                onChange={handleFileChange}
             />
 
             {/* ── HERO BANNER ── */}
@@ -2028,44 +2246,95 @@ const Schedule: React.FC<ScheduleProps> = ({
 
             {/* ── WEBHOOK SETTINGS PANEL ── */}
             {showSettings && (
-                <div className="bg-slate-905 border border-cyan-500/20 rounded-2xl p-5 text-white space-y-3 shadow-lg">
-                    <div className="flex justify-between items-center">
-                        <h4 className="font-extrabold text-xs text-cyan-400 uppercase tracking-wider">Make & Google Drive Webhook Settings</h4>
-                        <span className="text-[10px] text-slate-400 font-bold bg-slate-800 px-2 py-0.5 rounded">Lead Creation Trigger</span>
+                <div className="bg-[#0a192f] border border-cyan-500/30 rounded-2xl p-5 text-white space-y-4 shadow-xl">
+                    <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-3">
+                        <div>
+                            <h4 className="font-extrabold text-xs text-cyan-400 uppercase tracking-wider">Make.com & Google Drive Automation Settings</h4>
+                            <p className="text-[10px] text-slate-400 mt-0.5">
+                                Photos are stored in fast Cloud CDN for instant in-app viewing AND sent via Webhook URLs so Make.com saves them directly into Google Drive.
+                            </p>
+                        </div>
+                        <span className="text-[10px] text-emerald-300 font-black bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 rounded-full">Cloud + Drive Sync</span>
                     </div>
-                    <p className="text-[10px] text-slate-400">
-                        Paste your Make / Zapier Catch Webhook URL below. When a new project lead is created, the system triggers this webhook <strong>strictly once</strong> to create the project folders in Google Drive. Moving project cards between stages in the pipeline will not re-trigger Google Drive folder creation to prevent duplicates.
-                    </p>
-                    <div className="flex gap-2">
-                        <input 
-                            type="text" 
-                            placeholder="https://hooks.zapier.com/hooks/catch/123456/abcdef/" 
-                            value={zapierWebhookUrl}
-                            onChange={(e) => {
-                                setZapierWebhookUrl(e.target.value);
-                                localStorage.setItem('zapier_webhook_url', e.target.value);
-                                if (onUpdateWebhookUrl) onUpdateWebhookUrl(e.target.value);
-                            }}
-                            className="flex-grow bg-slate-950 border border-slate-750 rounded-xl px-3 py-2 text-xs text-slate-200 outline-none focus:border-cyan-400 font-bold"
-                        />
-                        {zapierWebhookUrl && (
-                            <button 
-                                onClick={() => {
-                                    setZapierWebhookUrl('');
-                                    localStorage.removeItem('zapier_webhook_url');
-                                    if (onUpdateWebhookUrl) onUpdateWebhookUrl('');
+
+                    {/* 1. Lead Creation + Initial Photos Webhook */}
+                    <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                            <label className="text-[11px] font-black text-white uppercase tracking-wide">
+                                1. New Lead + Initial Photos Webhook (Creates Drive Folder)
+                            </label>
+                            <span className="text-[9px] text-cyan-300 font-bold">Sends folderName + photos[]</span>
+                        </div>
+                        <p className="text-[10px] text-slate-400">
+                            Fires <strong>strictly once</strong> when creating a new lead. Includes <code className="text-cyan-300">photos[]</code> (name + public URL) so Make.com can immediately upload all initial site photos into the new Drive folder.
+                        </p>
+                        <div className="flex gap-2">
+                            <input 
+                                type="text" 
+                                placeholder="https://hook.us2.make.com/..." 
+                                value={zapierWebhookUrl}
+                                onChange={(e) => {
+                                    setZapierWebhookUrl(e.target.value);
+                                    localStorage.setItem('zapier_webhook_url', e.target.value);
+                                    if (onUpdateWebhookUrl) onUpdateWebhookUrl(e.target.value);
                                 }}
-                                className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 px-3 rounded-xl text-xs font-bold"
-                            >
-                                Clear
-                            </button>
+                                className="flex-grow bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400 font-bold"
+                            />
+                            {zapierWebhookUrl && (
+                                <button 
+                                    onClick={() => {
+                                        setZapierWebhookUrl('');
+                                        localStorage.removeItem('zapier_webhook_url');
+                                        if (onUpdateWebhookUrl) onUpdateWebhookUrl('');
+                                    }}
+                                    className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 px-3 rounded-xl text-xs font-bold"
+                                >
+                                    Clear
+                                </button>
+                            )}
+                        </div>
+                        {zapierWebhookUrl && (
+                            <div className="text-[10px] text-emerald-400 font-bold">
+                                ✓ Active — New leads create Drive folder + send captured photos automatically.
+                            </div>
                         )}
                     </div>
-                    {zapierWebhookUrl && (
-                        <div className="text-[9px] text-emerald-400 font-bold flex items-center gap-1">
-                            ✓ Integration Active. Drag project cards in pipeline to test.
+
+                    {/* 2. Optional Subsequent Photos Sync Webhook */}
+                    <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                        <div className="flex items-center justify-between">
+                            <label className="text-[11px] font-black text-amber-300 uppercase tracking-wide">
+                                2. Extra Photos Sync Webhook (Optional — For Photos Added Later)
+                            </label>
+                            <span className="text-[9px] text-amber-200 font-bold">action: UPLOAD_PHOTOS</span>
                         </div>
-                    )}
+                        <p className="text-[10px] text-slate-400">
+                            Optional second Make.com webhook to sync photos uploaded <em>after</em> lead creation (inside Project → Files) to the existing Google Drive folder without creating duplicate folders.
+                        </p>
+                        <div className="flex gap-2">
+                            <input
+                                type="text"
+                                placeholder="https://hook.us2.make.com/... (optional)"
+                                value={photosWebhookUrl}
+                                onChange={(e) => {
+                                    setPhotosWebhookUrl(e.target.value);
+                                    savePhotosWebhookUrlToCloud(e.target.value);
+                                }}
+                                className="flex-grow bg-slate-950 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-amber-400 font-bold"
+                            />
+                            {photosWebhookUrl && (
+                                <button
+                                    onClick={() => {
+                                        setPhotosWebhookUrl('');
+                                        savePhotosWebhookUrlToCloud('');
+                                    }}
+                                    className="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 px-3 rounded-xl text-xs font-bold"
+                                >
+                                    Clear
+                                </button>
+                            )}
+                        </div>
+                    </div>
                 </div>
             )}
 
@@ -2631,22 +2900,50 @@ const Schedule: React.FC<ScheduleProps> = ({
                     <div className="border border-slate-100 rounded-2xl overflow-hidden divide-y divide-slate-100">
                         {projects.map(p => {
                             const pm = getPMData(p);
+                            const allFiles = pm.files || [];
+                            const photoFiles = allFiles.filter(f => isImageFileItem(f) && f.url && f.url !== '#');
                             return (
                                 <div key={p.id} className="p-4 hover:bg-slate-50 transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white">
-                                    <div className="flex items-center gap-3">
-                                        <FolderOpen className="w-8 h-8 text-amber-500 fill-amber-100" />
-                                        <div>
-                                            <h4 className="font-extrabold text-xs text-[#0a192f]">Projects / {p.id} - {p.client} /</h4>
-                                            <span className="text-[9px] text-slate-400 font-bold">Contains Subfolders: `Photos & Videos`, `proposal`, `Contract & CO`, `Invoices`</span>
+                                    <div className="flex items-center gap-3 min-w-0">
+                                        {photoFiles.length > 0 ? (
+                                            <img
+                                                src={photoFiles[0].url}
+                                                alt={p.client}
+                                                className="w-11 h-11 rounded-xl object-cover border border-slate-200 shrink-0 shadow-sm"
+                                            />
+                                        ) : (
+                                            <FolderOpen className="w-8 h-8 text-amber-500 fill-amber-100 shrink-0" />
+                                        )}
+                                        <div className="min-w-0">
+                                            <h4 className="font-extrabold text-xs text-[#0a192f] truncate">{p.id} — {p.client}</h4>
+                                            <span className="text-[10px] text-slate-400 font-bold block truncate">{pm.address || p.name}</span>
                                         </div>
                                     </div>
-                                    <div className="flex items-center gap-2">
-                                        <span className="text-[10px] text-slate-400 font-bold bg-slate-100 px-2 py-1 rounded-xl">{(pm.files || []).length} files</span>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-[10px] text-cyan-700 font-black bg-cyan-50 border border-cyan-100 px-2.5 py-1 rounded-xl">
+                                            📷 {photoFiles.length} {photoFiles.length === 1 ? 'photo' : 'photos'}
+                                        </span>
+                                        <span className="text-[10px] text-slate-500 font-bold bg-slate-100 px-2.5 py-1 rounded-xl">
+                                            {allFiles.length} total files
+                                        </span>
+                                        {pm.driveFolderUrl && (
+                                            <a
+                                                href={pm.driveFolderUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] px-3 py-1.5 rounded-xl font-bold flex items-center gap-1"
+                                            >
+                                                <ExternalLink className="w-3.5 h-3.5" /> Google Drive
+                                            </a>
+                                        )}
                                         <button 
-                                            onClick={() => handleSelectProject(p)}
-                                            className="bg-cyan-50 hover:bg-cyan-100 text-cyan-700 border border-cyan-200 text-[10px] px-3 py-1.5 rounded-xl font-bold flex items-center gap-1"
+                                            onClick={() => {
+                                                handleSelectProject(p);
+                                                setProjectDetailTab('Files');
+                                            }}
+                                            className="bg-[#0a192f] hover:bg-slate-800 text-cyan-400 text-[10px] px-3 py-1.5 rounded-xl font-black flex items-center gap-1"
                                         >
-                                            <Eye className="w-3.5 h-3.5" /> View Drive Folders
+                                            <Eye className="w-3.5 h-3.5" /> Open Gallery & Files
                                         </button>
                                     </div>
                                 </div>
@@ -2874,6 +3171,79 @@ const Schedule: React.FC<ScheduleProps> = ({
                                             </div>
                                         )}
 
+                                        {/* Site Photos Quick Gallery on Overview */}
+                                        {(() => {
+                                            const pm = getPMData(selectedProject);
+                                            const photoItems = (pm.files || []).filter(f => isImageFileItem(f) && f.url && f.url !== '#');
+                                            return (
+                                                <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-3">
+                                                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                                                        <div className="flex items-center gap-2">
+                                                            <Camera className="w-4 h-4 text-cyan-600" />
+                                                            <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider">
+                                                                Site Photos ({photoItems.length})
+                                                            </h4>
+                                                        </div>
+                                                        <div className="flex items-center gap-2">
+                                                            <button
+                                                                type="button"
+                                                                disabled={isUploadingFiles}
+                                                                onClick={() => triggerFileMockUpload('Photos & Videos', true)}
+                                                                className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-sm"
+                                                            >
+                                                                {isUploadingFiles ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
+                                                                Take Photo
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setProjectDetailTab('Files')}
+                                                                className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-1.5 rounded-xl text-[10px] font-bold flex items-center gap-1"
+                                                            >
+                                                                <ImageIcon className="w-3.5 h-3.5" /> All Files
+                                                            </button>
+                                                        </div>
+                                                    </div>
+
+                                                    {photoItems.length === 0 ? (
+                                                        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-50 border border-dashed border-slate-200 rounded-xl p-4">
+                                                            <span className="text-xs text-slate-500 font-medium">
+                                                                No site photos uploaded yet. Take photos on site or add from your iPad gallery.
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                disabled={isUploadingFiles}
+                                                                onClick={() => triggerFileMockUpload('Photos & Videos', false)}
+                                                                className="bg-white hover:bg-slate-100 text-[#0a192f] border border-slate-200 px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1"
+                                                            >
+                                                                <Upload className="w-3.5 h-3.5 text-cyan-600" /> Add Photos
+                                                            </button>
+                                                        </div>
+                                                    ) : (
+                                                        <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+                                                            {photoItems.slice(0, 8).map((photo, idx) => (
+                                                                <button
+                                                                    key={photo.id}
+                                                                    type="button"
+                                                                    onClick={() => setLightboxState({ items: photoItems, index: idx })}
+                                                                    className="group relative aspect-square rounded-xl overflow-hidden border border-slate-200 bg-slate-100 hover:ring-2 hover:ring-cyan-500 transition-all"
+                                                                >
+                                                                    <img
+                                                                        src={photo.url}
+                                                                        alt={photo.name}
+                                                                        loading="lazy"
+                                                                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                                                    />
+                                                                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/75 to-transparent px-1.5 py-1 text-left">
+                                                                        <span className="text-[9px] text-white font-bold block truncate">{photo.name}</span>
+                                                                    </div>
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
+
                                         {/* Activity Log Card */}
                                         <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-3">
                                             <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider border-b border-slate-100 pb-2">Activity History Log</h4>
@@ -3014,8 +3384,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         )}
                                         <button 
                                             type="button" 
-                                            onClick={() => triggerFileMockUpload('Site Visit')}
-                                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                                            disabled={isUploadingFiles}
+                                            onClick={() => triggerFileMockUpload('Photos & Videos', true)}
+                                            className="bg-[#0a192f] hover:bg-slate-800 disabled:opacity-50 text-cyan-400 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5"
+                                        >
+                                            <Camera className="w-4 h-4" /> Take Photo
+                                        </button>
+                                        <button 
+                                            type="button" 
+                                            disabled={isUploadingFiles}
+                                            onClick={() => triggerFileMockUpload('Photos & Videos', false)}
+                                            className="bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
                                         >
                                             <Upload className="w-4 h-4 text-slate-500" /> Upload Photos / Docs
                                         </button>
@@ -3403,56 +3782,292 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 </div>
                             )}
 
-                            {/* FILES TAB (GOOGLE DRIVE INTEGRATION) */}
-                            {projectDetailTab === 'Files' && (
-                                <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4">
-                                    <div className="flex justify-between items-center border-b border-slate-100 pb-2">
-                                        <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider">Simulated Google Drive Project Files</h4>
-                                        <span className="text-[10px] text-slate-400 font-bold">Drive path: `Projects / {selectedProject.id} - {selectedProject.client} /`</span>
-                                    </div>
+                            {/* FILES TAB (CLOUD PHOTO GALLERY + GOOGLE DRIVE SYNC) */}
+                            {projectDetailTab === 'Files' && (() => {
+                                const pm = getPMData(selectedProject);
+                                const allFiles = pm.files || [];
+                                const mediaFiles = allFiles.filter(f => f.folder === 'Photos & Videos');
+                                const imageFiles = mediaFiles.filter(f => isImageFileItem(f) && f.url && f.url !== '#');
+                                const nonImageMedia = mediaFiles.filter(f => !isImageFileItem(f) || !f.url || f.url === '#');
+                                const docFolders: ProjectFileFolder[] = ['proposal', 'Contract & CO', 'Invoices'];
 
-                                    {/* Google Drive Sub-folders Grid */}
-                                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                                        {[
-                                            'Photos & Videos', 'proposal', 'Contract & CO', 'Invoices'
-                                        ].map(folder => {
-                                            const folderFiles = (getPMData(selectedProject).files || []).filter(f => f.folder === folder);
-                                            return (
-                                                <div key={folder} className="border border-slate-100 bg-slate-50 p-4 rounded-2xl flex flex-col justify-between space-y-3">
-                                                    <div className="flex items-center gap-2">
-                                                        <FolderOpen className="w-6 h-6 text-amber-500 fill-amber-100" />
-                                                        <span className="font-black text-[11px] text-[#0a192f] truncate">{folder}</span>
-                                                    </div>
-                                                    
-                                                    <div className="text-[10px] text-slate-500 space-y-1">
-                                                        {folderFiles.length === 0 ? (
-                                                            <span className="text-[9px] text-slate-400 italic block">No files uploaded</span>
-                                                        ) : (
-                                                            folderFiles.map(f => (
-                                                                <a 
-                                                                    key={f.id} 
-                                                                    href={f.url} 
-                                                                    className="text-cyan-600 font-bold block truncate hover:underline"
-                                                                    title={f.name}
-                                                                >
-                                                                    📄 {f.name}
-                                                                </a>
-                                                            ))
-                                                        )}
-                                                    </div>
+                                return (
+                                    <div className="space-y-5">
+                                        {/* Top Cloud + Google Drive Action Bar */}
+                                        <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4">
+                                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                                                <div>
+                                                    <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider flex items-center gap-2">
+                                                        <ImageIcon className="w-4 h-4 text-cyan-600" />
+                                                        Project Photos & Files (App Cloud + Google Drive)
+                                                    </h4>
+                                                    <span className="text-[10px] text-slate-400 font-bold block mt-0.5">
+                                                        Drive Folder: {pm.address || selectedProject.client} • {allFiles.length} total file(s)
+                                                    </span>
+                                                </div>
 
-                                                    <button 
-                                                        onClick={() => triggerFileMockUpload(folder)}
-                                                        className="w-full bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 text-[10px] py-1 rounded-lg font-bold flex items-center justify-center gap-1 mt-2"
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    {pm.driveFolderUrl ? (
+                                                        <>
+                                                            <a
+                                                                href={pm.driveFolderUrl}
+                                                                target="_blank"
+                                                                rel="noopener noreferrer"
+                                                                className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm"
+                                                            >
+                                                                <ExternalLink className="w-3.5 h-3.5" /> Open Google Drive Folder
+                                                            </a>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setDriveLinkInput(pm.driveFolderUrl || '');
+                                                                    setEditingDriveLink(true);
+                                                                }}
+                                                                className="bg-slate-100 hover:bg-slate-200 text-slate-600 px-2.5 py-2 rounded-xl text-[10px] font-bold"
+                                                                title="Edit Google Drive link"
+                                                            >
+                                                                <Link2 className="w-3.5 h-3.5" />
+                                                            </button>
+                                                        </>
+                                                    ) : (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                setDriveLinkInput('');
+                                                                setEditingDriveLink(!editingDriveLink);
+                                                            }}
+                                                            className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5"
+                                                        >
+                                                            <Link2 className="w-3.5 h-3.5 text-emerald-600" /> Link Google Drive Folder
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+
+                                            {/* Inline Google Drive URL Editor */}
+                                            {editingDriveLink && (
+                                                <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 flex flex-wrap items-center gap-2">
+                                                    <input
+                                                        type="url"
+                                                        value={driveLinkInput}
+                                                        onChange={(e) => setDriveLinkInput(e.target.value)}
+                                                        placeholder="Paste Google Drive folder URL (https://drive.google.com/drive/folders/...)"
+                                                        className="flex-1 min-w-[220px] bg-white border border-emerald-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-700 outline-none focus:border-emerald-500"
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleSaveDriveFolderUrl}
+                                                        className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-2 rounded-xl text-[11px] font-black uppercase"
                                                     >
-                                                        <Upload className="w-3 h-3 text-slate-400" /> Upload File
+                                                        Save Link
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setEditingDriveLink(false)}
+                                                        className="bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 px-3 py-2 rounded-xl text-[11px] font-bold"
+                                                    >
+                                                        Cancel
                                                     </button>
                                                 </div>
-                                            );
-                                        })}
+                                            )}
+
+                                            {/* Primary Photo Capture & Upload Buttons */}
+                                            <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200/70 rounded-2xl p-3.5">
+                                                <div className="flex items-center gap-2.5">
+                                                    <div className="bg-cyan-100 text-cyan-700 p-2 rounded-xl">
+                                                        <Camera className="w-5 h-5" />
+                                                    </div>
+                                                    <div>
+                                                        <h5 className="font-black text-xs text-[#0a192f] uppercase tracking-wide">
+                                                            Photos & Videos ({mediaFiles.length})
+                                                        </h5>
+                                                        <p className="text-[10px] text-slate-500 font-medium">
+                                                            {isUploadingFiles
+                                                                ? uploadProgressText
+                                                                : 'Compressed automatically for fast iPad upload & instant gallery viewing.'}
+                                                        </p>
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <button
+                                                        type="button"
+                                                        disabled={isUploadingFiles}
+                                                        onClick={() => triggerFileMockUpload('Photos & Videos', true)}
+                                                        className="bg-[#0a192f] hover:bg-slate-800 disabled:opacity-50 text-cyan-400 px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
+                                                    >
+                                                        {isUploadingFiles ? <Loader2 className="w-4 h-4 animate-spin" /> : <Camera className="w-4 h-4" />}
+                                                        Take Photo
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        disabled={isUploadingFiles}
+                                                        onClick={() => triggerFileMockUpload('Photos & Videos', false)}
+                                                        className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
+                                                    >
+                                                        <Upload className="w-4 h-4" />
+                                                        Upload Photos
+                                                    </button>
+                                                </div>
+                                            </div>
+
+                                            {/* Visual Photo Gallery Grid */}
+                                            {imageFiles.length === 0 && nonImageMedia.length === 0 ? (
+                                                <div className="border-2 border-dashed border-slate-200 rounded-2xl p-8 text-center space-y-2 bg-slate-50/50">
+                                                    <ImageIcon className="w-9 h-9 text-slate-300 mx-auto" />
+                                                    <p className="text-xs font-bold text-slate-500">No site photos uploaded yet for this project.</p>
+                                                    <p className="text-[10px] text-slate-400">Tap <strong>Take Photo</strong> on your iPad/phone or <strong>Upload Photos</strong> to add multiple photos at once.</p>
+                                                </div>
+                                            ) : (
+                                                <>
+                                                    {imageFiles.length > 0 && (
+                                                        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+                                                            {imageFiles.map((photo, idx) => (
+                                                                <div
+                                                                    key={photo.id}
+                                                                    className="group bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm hover:shadow-md hover:border-cyan-300 transition-all flex flex-col"
+                                                                >
+                                                                    <div
+                                                                        onClick={() => setLightboxState({ items: imageFiles, index: idx })}
+                                                                        className="relative aspect-[4/3] bg-slate-100 overflow-hidden cursor-pointer"
+                                                                    >
+                                                                        <img
+                                                                            src={photo.url}
+                                                                            alt={photo.name}
+                                                                            loading="lazy"
+                                                                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                                                        />
+                                                                        {photo.syncedToDrive && (
+                                                                            <span className="absolute top-2 left-2 bg-emerald-600/90 text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md shadow">
+                                                                                Drive Synced
+                                                                            </span>
+                                                                        )}
+                                                                        <div className="absolute inset-0 bg-slate-950/0 group-hover:bg-slate-950/25 transition-colors flex items-center justify-center">
+                                                                            <Eye className="w-6 h-6 text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow" />
+                                                                        </div>
+                                                                    </div>
+                                                                    <div className="p-2.5 flex items-center justify-between gap-2 bg-white">
+                                                                        <div className="min-w-0">
+                                                                            <p className="text-[10px] font-bold text-slate-800 truncate" title={photo.name}>{photo.name}</p>
+                                                                            <p className="text-[9px] text-slate-400 font-semibold">{photo.size} • {photo.date}</p>
+                                                                        </div>
+                                                                        <div className="flex items-center gap-1 shrink-0">
+                                                                            <a
+                                                                                href={photo.url}
+                                                                                target="_blank"
+                                                                                rel="noopener noreferrer"
+                                                                                className="p-1.5 rounded-lg hover:bg-cyan-50 text-slate-400 hover:text-cyan-600"
+                                                                                title="Open full size"
+                                                                            >
+                                                                                <ExternalLink className="w-3.5 h-3.5" />
+                                                                            </a>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleDeleteProjectFile(photo)}
+                                                                                className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                                                                                title="Delete photo"
+                                                                            >
+                                                                                <Trash2 className="w-3.5 h-3.5" />
+                                                                            </button>
+                                                                        </div>
+                                                                    </div>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    )}
+
+                                                    {nonImageMedia.length > 0 && (
+                                                        <div className="space-y-1.5 pt-2">
+                                                            <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Other Media Files</span>
+                                                            <div className="grid sm:grid-cols-2 gap-2">
+                                                                {nonImageMedia.map(f => (
+                                                                    <div key={f.id} className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                                                                        <a
+                                                                            href={f.url}
+                                                                            target={f.url !== '#' ? '_blank' : undefined}
+                                                                            rel="noopener noreferrer"
+                                                                            className="text-xs font-bold text-cyan-700 hover:underline truncate"
+                                                                        >
+                                                                            🎬 {f.name} ({f.size})
+                                                                        </a>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => handleDeleteProjectFile(f)}
+                                                                            className="text-slate-400 hover:text-rose-600 p-1"
+                                                                        >
+                                                                            <Trash2 className="w-3.5 h-3.5" />
+                                                                        </button>
+                                                                    </div>
+                                                                ))}
+                                                            </div>
+                                                        </div>
+                                                    )}
+                                                </>
+                                            )}
+                                        </div>
+
+                                        {/* Document Sub-folders Grid (Proposal, Contract & CO, Invoices) */}
+                                        <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-3">
+                                            <h5 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider border-b border-slate-100 pb-2">
+                                                Project Document Folders
+                                            </h5>
+                                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                                {docFolders.map(folder => {
+                                                    const folderFiles = allFiles.filter(f => f.folder === folder);
+                                                    return (
+                                                        <div key={folder} className="border border-slate-200/80 bg-slate-50/70 p-4 rounded-2xl flex flex-col justify-between space-y-3">
+                                                            <div className="flex items-center justify-between">
+                                                                <div className="flex items-center gap-2">
+                                                                    <FolderOpen className="w-5 h-5 text-amber-500 fill-amber-100" />
+                                                                    <span className="font-black text-xs text-[#0a192f] capitalize">{folder}</span>
+                                                                </div>
+                                                                <span className="text-[10px] font-bold text-slate-400">{folderFiles.length}</span>
+                                                            </div>
+
+                                                            <div className="text-[11px] text-slate-600 space-y-1.5 min-h-[36px]">
+                                                                {folderFiles.length === 0 ? (
+                                                                    <span className="text-[10px] text-slate-400 italic block">No files uploaded</span>
+                                                                ) : (
+                                                                    folderFiles.map(f => (
+                                                                        <div key={f.id} className="flex items-center justify-between gap-2 bg-white border border-slate-100 rounded-lg px-2 py-1">
+                                                                            <a
+                                                                                href={f.url}
+                                                                                target={f.url !== '#' ? '_blank' : undefined}
+                                                                                rel="noopener noreferrer"
+                                                                                className="text-cyan-700 font-bold truncate hover:underline"
+                                                                                title={`${f.name} (${f.size})`}
+                                                                            >
+                                                                                📄 {f.name}
+                                                                            </a>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleDeleteProjectFile(f)}
+                                                                                className="text-slate-300 hover:text-rose-500 shrink-0"
+                                                                                title="Delete file"
+                                                                            >
+                                                                                <Trash2 className="w-3 h-3" />
+                                                                            </button>
+                                                                        </div>
+                                                                    ))
+                                                                )}
+                                                            </div>
+
+                                                            <button
+                                                                type="button"
+                                                                disabled={isUploadingFiles}
+                                                                onClick={() => triggerFileMockUpload(folder, false)}
+                                                                className="w-full bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 border border-slate-200 text-[10px] py-2 rounded-xl font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all"
+                                                            >
+                                                                <Upload className="w-3.5 h-3.5 text-cyan-600" /> Upload File
+                                                            </button>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
                                     </div>
-                                </div>
-                            )}
+                                );
+                            })()}
 
                             {/* SCHEDULE TAB */}
                             {projectDetailTab === 'Schedule' && (
@@ -4368,6 +4983,89 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 />
                             </div>
 
+                            {/* SITE PHOTOS CAPTURE (App Cloud Gallery + Automatic Google Drive Upload!) */}
+                            <div className="bg-cyan-50/70 border-2 border-dashed border-cyan-300 rounded-2xl p-3.5 space-y-2.5">
+                                <input
+                                    type="file"
+                                    ref={leadCameraInputRef}
+                                    accept="image/*"
+                                    capture="environment"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                        handleAddLeadPhotos(e.target.files);
+                                        e.target.value = '';
+                                    }}
+                                />
+                                <input
+                                    type="file"
+                                    ref={leadGalleryInputRef}
+                                    accept="image/*"
+                                    multiple
+                                    className="hidden"
+                                    onChange={(e) => {
+                                        handleAddLeadPhotos(e.target.files);
+                                        e.target.value = '';
+                                    }}
+                                />
+
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2">
+                                        <div className="bg-[#0a192f] text-cyan-400 p-1.5 rounded-xl">
+                                            <Camera className="w-4 h-4" />
+                                        </div>
+                                        <div>
+                                            <span className="font-black text-[11px] uppercase tracking-wide text-[#0a192f] block">
+                                                Site Photos / Fotos del Sitio ({newLeadPhotos.length})
+                                            </span>
+                                            <span className="text-[10px] text-cyan-800 font-medium block">
+                                                Saved in App Gallery & sent to Google Drive folder on creation
+                                            </span>
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            disabled={isCreatingLead}
+                                            onClick={() => leadCameraInputRef.current?.click()}
+                                            className="bg-[#0a192f] hover:bg-slate-800 disabled:opacity-50 text-cyan-400 px-3 py-2 rounded-xl font-black text-[10px] uppercase tracking-wider flex items-center gap-1 shadow-sm transition-all"
+                                        >
+                                            <Camera className="w-3.5 h-3.5" /> Take Photo
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={isCreatingLead}
+                                            onClick={() => leadGalleryInputRef.current?.click()}
+                                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-2 rounded-xl font-black text-[10px] uppercase tracking-wider flex items-center gap-1 shadow-sm transition-all"
+                                        >
+                                            <ImageIcon className="w-3.5 h-3.5" /> Add Photos
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {newLeadPhotos.length > 0 && (
+                                    <div className="grid grid-cols-4 gap-2 pt-1">
+                                        {newLeadPhotos.map((photo) => (
+                                            <div key={photo.id} className="relative aspect-square rounded-xl overflow-hidden border border-cyan-200 bg-white shadow-sm group">
+                                                <img
+                                                    src={photo.previewUrl}
+                                                    alt={photo.name}
+                                                    className="w-full h-full object-cover"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    disabled={isCreatingLead}
+                                                    onClick={() => handleRemoveLeadPhoto(photo.id)}
+                                                    className="absolute top-1 right-1 bg-rose-600 hover:bg-rose-500 text-white p-0.5 rounded-full shadow"
+                                                    title="Remove photo"
+                                                >
+                                                    <X className="w-3 h-3" />
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+
                             {/* FENCING SKETCH / CROQUIS LAUNCHER (Strictly for Fencing Leads) */}
                             {isFencingMode && (
                                 <div className="bg-emerald-50/80 border-2 border-dashed border-emerald-300 rounded-2xl p-3.5 space-y-2.5">
@@ -4460,7 +5158,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                     {isCreatingLead ? (
                                         <>
                                             <Loader2 className="w-4 h-4 animate-spin" />
-                                            <span>Creating Lead...</span>
+                                            <span>{leadUploadStatus || 'Creating Lead...'}</span>
                                         </>
                                     ) : (
                                         <span>{isFencingMode ? 'Create Fencing Lead' : 'Create Lead'}</span>
@@ -4665,6 +5363,126 @@ const Schedule: React.FC<ScheduleProps> = ({
                     </div>
                 </div>
             )}
+
+            {/* ── FULLSCREEN PHOTO LIGHTBOX VIEWER ── */}
+            {lightboxState && lightboxState.items[lightboxState.index] && (() => {
+                const currentPhoto = lightboxState.items[lightboxState.index];
+                const total = lightboxState.items.length;
+                return (
+                    <div
+                        className="fixed inset-0 bg-slate-950/95 backdrop-blur-md z-[90] flex flex-col justify-between p-4 md:p-6 select-none"
+                        onClick={() => setLightboxState(null)}
+                    >
+                        {/* Top Lightbox Header */}
+                        <div
+                            className="flex flex-wrap items-center justify-between gap-3 text-white"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="min-w-0">
+                                <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full">
+                                    Photo {lightboxState.index + 1} of {total}
+                                </span>
+                                <h4 className="font-bold text-sm truncate mt-1">{currentPhoto.name}</h4>
+                                <p className="text-[11px] text-slate-400">{currentPhoto.size} • {currentPhoto.date}</p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <a
+                                    href={currentPhoto.url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="bg-white/10 hover:bg-white/20 text-white px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                                >
+                                    <ExternalLink className="w-4 h-4" /> Open Full Size
+                                </a>
+                                <a
+                                    href={currentPhoto.url}
+                                    download={currentPhoto.name}
+                                    className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-3 py-2 rounded-xl text-xs font-black flex items-center gap-1.5"
+                                >
+                                    <Download className="w-4 h-4" /> Download
+                                </a>
+                                <button
+                                    type="button"
+                                    onClick={() => handleDeleteProjectFile(currentPhoto)}
+                                    className="bg-rose-600/80 hover:bg-rose-600 text-white p-2 rounded-xl"
+                                    title="Delete photo"
+                                >
+                                    <Trash2 className="w-4 h-4" />
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setLightboxState(null)}
+                                    className="bg-white/10 hover:bg-white/20 text-white p-2 rounded-xl"
+                                    title="Close (Esc)"
+                                >
+                                    <X className="w-5 h-5" />
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Center Image + Prev/Next Controls */}
+                        <div className="relative flex-1 flex items-center justify-center my-4 min-h-0">
+                            {total > 1 && (
+                                <button
+                                    type="button"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setLightboxState(prev => prev ? { ...prev, index: (prev.index - 1 + total) % total } : null);
+                                    }}
+                                    className="absolute left-2 md:left-4 z-10 bg-slate-900/80 hover:bg-slate-800 text-white p-3 rounded-full border border-white/15 shadow-xl"
+                                    title="Previous photo"
+                                >
+                                    <ChevronLeft className="w-6 h-6" />
+                                </button>
+                            )}
+
+                            <img
+                                src={currentPhoto.url}
+                                alt={currentPhoto.name}
+                                onClick={(e) => e.stopPropagation()}
+                                className="max-h-[75vh] max-w-[90vw] object-contain rounded-2xl shadow-2xl border border-white/10"
+                            />
+
+                            {total > 1 && (
+                                <button
+                                    type="button"
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setLightboxState(prev => prev ? { ...prev, index: (prev.index + 1) % total } : null);
+                                    }}
+                                    className="absolute right-2 md:right-4 z-10 bg-slate-900/80 hover:bg-slate-800 text-white p-3 rounded-full border border-white/15 shadow-xl"
+                                    title="Next photo"
+                                >
+                                    <ChevronRight className="w-6 h-6" />
+                                </button>
+                            )}
+                        </div>
+
+                        {/* Bottom Thumbnail Filmstrip */}
+                        {total > 1 && (
+                            <div
+                                className="flex items-center justify-center gap-2 overflow-x-auto pb-1"
+                                onClick={(e) => e.stopPropagation()}
+                            >
+                                {lightboxState.items.map((item, idx) => (
+                                    <button
+                                        key={item.id}
+                                        type="button"
+                                        onClick={() => setLightboxState(prev => prev ? { ...prev, index: idx } : null)}
+                                        className={`w-14 h-14 rounded-xl overflow-hidden border-2 transition-all shrink-0 ${
+                                            idx === lightboxState.index
+                                                ? 'border-cyan-400 scale-105 shadow-lg'
+                                                : 'border-white/15 opacity-55 hover:opacity-100'
+                                        }`}
+                                    >
+                                        <img src={item.url} alt={item.name} className="w-full h-full object-cover" />
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                );
+            })()}
 
             {/* ── FENCING SKETCH PAD MODAL (Lazy-loaded ONLY when opened!) ── */}
             {sketchModalOpen && (
