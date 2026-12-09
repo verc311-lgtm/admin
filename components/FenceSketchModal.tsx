@@ -108,10 +108,13 @@ export interface SketchBackgroundImage {
     scale: number;
 }
 
+export type ScaleOption = 10 | 20 | 25 | 50 | 100;
+
 export interface FenceSketchData {
     elements: SketchElement[];
     notes?: string;
     backgroundImage?: SketchBackgroundImage | null;
+    scaleFtPerSquare?: ScaleOption;
     updatedAt: string;
     summary: {
         totalLF: number;
@@ -187,7 +190,75 @@ const TEXT_COLORS = [
     { name: 'Amber', value: '#b45309' }
 ];
 
-const QUICK_FOOTAGES = ['8', '16', '24', '32', '40', '50', '75', '100'];
+const SCALE_PRESETS: Record<ScaleOption, {
+    label: string;
+    name: string;
+    pxPerFt: number;
+    gridFt: number;
+    squareFt: number;
+    sheetW: number;
+    sheetH: number;
+    desc: string;
+    quickFootages: string[];
+}> = {
+    10: {
+        label: "1:10'",
+        name: 'Detail (Small Yard)',
+        pxPerFt: 10,
+        gridFt: 2,
+        squareFt: 10,
+        sheetW: 128,
+        sheetH: 80,
+        desc: "Up to 125' • 8ft super clear",
+        quickFootages: ['8', '16', '24', '32', '40', '50', '75', '100']
+    },
+    20: {
+        label: "1:20'",
+        name: 'Medium Lot',
+        pxPerFt: 5,
+        gridFt: 4,
+        squareFt: 20,
+        sheetW: 256,
+        sheetH: 160,
+        desc: "Up to 250' • Standard residential",
+        quickFootages: ['16', '25', '40', '50', '75', '100', '150', '200']
+    },
+    25: {
+        label: "1:25'",
+        name: 'Large Lot',
+        pxPerFt: 4,
+        gridFt: 5,
+        squareFt: 25,
+        sheetW: 320,
+        sheetH: 200,
+        desc: "Up to 320' • 1 Grid = 5 FT",
+        quickFootages: ['25', '50', '75', '100', '150', '200', '250', '300']
+    },
+    50: {
+        label: "1:50'",
+        name: 'Estate / Acreage',
+        pxPerFt: 2,
+        gridFt: 10,
+        squareFt: 50,
+        sheetW: 640,
+        sheetH: 400,
+        desc: "Up to 640' • 1 Grid = 10 FT",
+        quickFootages: ['50', '100', '150', '200', '300', '400', '500', '600']
+    },
+    100: {
+        label: "1:100'",
+        name: 'Ranch / Commercial',
+        pxPerFt: 1,
+        gridFt: 20,
+        squareFt: 100,
+        sheetW: 1280,
+        sheetH: 800,
+        desc: "Up to 1,280' • Huge perimeters",
+        quickFootages: ['100', '200', '300', '400', '500', '750', '1000', '1200']
+    }
+};
+
+const SCALE_ORDER: ScaleOption[] = [10, 20, 25, 50, 100];
 
 const uid = () => Math.random().toString(36).substring(2, 10);
 
@@ -290,10 +361,11 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     const [ratesSaveMsg, setRatesSaveMsg] = useState<string | null>(null);
 
     // Precision & Apple Pencil Controls
-    // Real Architectural Scale: 'standard' = 10 px/ft (1 Grid = 2 FT, Major = 10 FT -> 8ft = 80px clearly visible!)
-    // 'large' = 5 px/ft (1 Grid = 4 FT, Major = 20 FT for extra-large 200+ ft lots)
-    const [scaleMode, setScaleMode] = useState<'standard' | 'large'>('standard');
-    const pxPerFt = scaleMode === 'standard' ? 10 : 5;
+    // Multi-Scale Architectural Selector: 1:10' (128'), 1:20' (256'), 1:25' (320'), 1:50' (640'), 1:100' (1,280')
+    const [scaleFtPerSquare, setScaleFtPerSquare] = useState<ScaleOption>(initialData?.scaleFtPerSquare || 10);
+    const [showScaleMenu, setShowScaleMenu] = useState(false);
+    const activeScaleCfg = SCALE_PRESETS[scaleFtPerSquare] || SCALE_PRESETS[10];
+    const pxPerFt = activeScaleCfg.pxPerFt;
     const [snapToGrid, setSnapToGrid] = useState(true);
     const [orthoSnap, setOrthoSnap] = useState(true);
     const [chainDraw, setChainDraw] = useState(false);
@@ -369,6 +441,8 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             setHistoryState({ stack: [initEls], index: 0 });
             setSketchNotes(initialData?.notes || '');
             setBgImage(initialData?.backgroundImage || null);
+            setScaleFtPerSquare(initialData?.scaleFtPerSquare && SCALE_PRESETS[initialData.scaleFtPerSquare] ? initialData.scaleFtPerSquare : 10);
+            setShowScaleMenu(false);
             setSelectedId(null);
             setDraftElement(null);
             setDragState(null);
@@ -1174,6 +1248,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     elements,
                     notes: sketchNotes,
                     backgroundImage: bgImage,
+                    scaleFtPerSquare,
                     updatedAt: new Date().toISOString(),
                     summary: computeSketchSummary(elements)
                 };
@@ -1284,7 +1359,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(7.4);
         doc.setTextColor(15, 118, 110);
-        doc.text(`Fence Height: ${report.heightsSummary}`, col1X + 4, tbY + 18);
+        doc.text(`Fence Height: ${report.heightsSummary}   •   Scale: ${activeScaleCfg.label} (1 Grid = ${activeScaleCfg.gridFt}')`, col1X + 4, tbY + 18);
 
         // Col 2: Quick Takeoff & Price Summary
         doc.setFont('helvetica', 'bold');
@@ -2631,7 +2706,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             <div className="mt-1.5 flex items-center justify-center gap-1">
                                 <div className="bg-slate-900/85 backdrop-blur-md text-white px-2.5 py-1 rounded-full shadow-lg border border-slate-700/80 flex items-center gap-1 text-[10px]">
                                     <span className="text-slate-400 font-bold uppercase mr-1">Quick LF:</span>
-                                    {QUICK_FOOTAGES.map(ft => (
+                                    {activeScaleCfg.quickFootages.map(ft => (
                                         <button
                                             key={ft}
                                             type="button"
@@ -2766,12 +2841,10 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             </g>
 
                             {/* Scale Legend */}
-                            <g transform={`translate(24, ${CANVAS_H - 22})`} pointerEvents="none" opacity={0.9}>
-                                <rect x={0} y={-15} width={295} height={22} rx={6} fill="#ffffff" fillOpacity={0.93} stroke="#e2e8f0" />
-                                <text x={10} y={-1} fontSize={9.5} fontWeight="800" fill="#475569" fontFamily="system-ui, sans-serif">
-                                    {scaleMode === 'standard'
-                                        ? 'COASTAL VA FENCING • 1 Grid = 2 FT (Square = 10 FT)'
-                                        : 'COASTAL VA FENCING • 1 Grid = 4 FT (Square = 20 FT)'}
+                            <g transform={`translate(24, ${CANVAS_H - 22})`} pointerEvents="none" opacity={0.92}>
+                                <rect x={0} y={-15} width={388} height={22} rx={6} fill="#ffffff" fillOpacity={0.94} stroke="#e2e8f0" />
+                                <text x={10} y={-1} fontSize={9.2} fontWeight="800" fill="#475569" fontFamily="system-ui, sans-serif">
+                                    COASTAL VA FENCING • Scale {activeScaleCfg.label} (1 Grid = {activeScaleCfg.gridFt}' • Square = {activeScaleCfg.squareFt}' • Sheet = {activeScaleCfg.sheetW}'×{activeScaleCfg.sheetH}')
                                 </text>
                             </g>
 
@@ -2956,17 +3029,81 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             <Link2 className="w-3.5 h-3.5" />
                             <span className="hidden sm:inline">Chain</span>
                         </button>
-                        <button
-                            type="button"
-                            onClick={() => setScaleMode(s => s === 'standard' ? 'large' : 'standard')}
-                            className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
-                                scaleMode === 'standard' ? 'bg-teal-500/25 text-teal-300 border border-teal-400/40' : 'bg-amber-500/25 text-amber-300 border border-amber-400/40'
-                            }`}
-                            title="Toggle Drawing Scale: 10ft/square (Standard Residential) or 20ft/square (Large Lot)"
-                        >
-                            <Ruler className="w-3.5 h-3.5" />
-                            <span>{scaleMode === 'standard' ? '1:10\'' : '1:20\''}</span>
-                        </button>
+                        <div className="relative">
+                            <button
+                                type="button"
+                                onClick={() => setShowScaleMenu(s => !s)}
+                                className={`px-2.5 h-9 rounded-xl text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${
+                                    showScaleMenu
+                                        ? 'bg-teal-500 text-slate-950 shadow'
+                                        : 'bg-teal-500/25 text-teal-300 border border-teal-400/40 hover:bg-teal-500/35'
+                                }`}
+                                title="Choose Drawing Scale (1:10' up to 1:100' for 100ft–1,280ft lots)"
+                            >
+                                <Ruler className="w-3.5 h-3.5" />
+                                <span>Scale {activeScaleCfg.label}</span>
+                            </button>
+
+                            {showScaleMenu && (
+                                <div className="absolute bottom-12 left-0 w-72 bg-slate-900/98 backdrop-blur-xl text-white rounded-2xl shadow-2xl border border-slate-700 p-2.5 space-y-1.5 z-50">
+                                    <div className="flex items-center justify-between px-1.5 pb-1 border-b border-slate-800">
+                                        <span className="text-[10px] font-black uppercase tracking-wider text-teal-400">
+                                            Architectural Drawing Scale
+                                        </span>
+                                        <button type="button" onClick={() => setShowScaleMenu(false)} className="text-slate-400 hover:text-white">
+                                            <X className="w-3.5 h-3.5" />
+                                        </button>
+                                    </div>
+
+                                    {SCALE_ORDER.map(sc => {
+                                        const cfg = SCALE_PRESETS[sc];
+                                        const active = scaleFtPerSquare === sc;
+                                        return (
+                                            <button
+                                                key={sc}
+                                                type="button"
+                                                onClick={() => {
+                                                    setScaleFtPerSquare(sc);
+                                                    setShowScaleMenu(false);
+                                                }}
+                                                className={`w-full text-left px-2.5 py-2 rounded-xl flex items-center justify-between gap-2 transition-all ${
+                                                    active
+                                                        ? 'bg-teal-500/25 border border-teal-400/60 text-white'
+                                                        : 'hover:bg-white/10 text-slate-300 border border-transparent'
+                                                }`}
+                                            >
+                                                <div>
+                                                    <div className="flex items-center gap-1.5">
+                                                        <span className="font-black text-xs text-teal-300">{cfg.label}</span>
+                                                        <span className="font-bold text-[11px]">{cfg.name}</span>
+                                                    </div>
+                                                    <p className="text-[10px] text-slate-400">{cfg.desc}</p>
+                                                </div>
+                                                {active && <Check className="w-4 h-4 text-teal-400 shrink-0" />}
+                                            </button>
+                                        );
+                                    })}
+
+                                    {elements.some(e => e.kind === 'fence') && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                const next = elements.map(el => {
+                                                    if (el.kind !== 'fence') return el;
+                                                    const dist = Math.hypot(el.x2 - el.x1, el.y2 - el.y1);
+                                                    return { ...el, lengthFt: String(Math.max(1, Math.round(dist / pxPerFt))) };
+                                                });
+                                                pushHistory(next);
+                                                setShowScaleMenu(false);
+                                            }}
+                                            className="w-full mt-1 py-1.5 px-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-300 text-[10px] font-black uppercase tracking-wide flex items-center justify-center gap-1"
+                                        >
+                                            <RefreshCw className="w-3 h-3" /> Recalculate Drawn Lines to {activeScaleCfg.label}
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+                        </div>
 
                         <div className="w-px h-5 bg-slate-700 mx-0.5" />
 
