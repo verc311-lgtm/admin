@@ -1256,7 +1256,9 @@ const Schedule: React.FC<ScheduleProps> = ({
 
         setApprovalForm({
             approvedDate: pm.proposal?.approvedDate || new Date().toISOString().split('T')[0],
-            approvedAmount: pm.proposal?.approvedAmount || pm.proposal?.price || project.totalAmount || 0,
+            approvedAmount: pm.checklist?.signContract
+                ? (pm.contract?.amount || pm.proposal?.approvedAmount || project.totalAmount || 0)
+                : (project.totalAmount || 0),
             signature: pm.proposal?.signature || '',
             depositRequired: pm.proposal?.depositRequired || 0,
             depositReceived: pm.proposal?.depositReceived || false
@@ -1361,27 +1363,20 @@ const Schedule: React.FC<ScheduleProps> = ({
             ? 'PROPOSAL'
             : currentStage;
 
-        const extraFields: Partial<Project> = {};
-        if (saved.totalPrice > 0) {
-            extraFields.totalAmount = saved.totalPrice;
-            extraFields.balance = Math.max(0, saved.totalPrice - (selectedProject.paidAmount || 0));
-        }
-
+        // NEVER modify project totalAmount / balance when saving an AI Proposal.
+        // Total Price remains $0 until the user manually enters and saves the Contract Amount in the Contract tab.
         setProposalForm(prev => ({
             ...prev,
             title: saved.projectTitle || prev.title,
             scope: saved.scopeOfWork || prev.scope,
             price: saved.totalPrice || prev.price
         }));
-        setApprovalForm(prev => ({
-            ...prev,
-            approvedAmount: saved.totalPrice || prev.approvedAmount
-        }));
 
-        await savePMData(selectedProject.id, targetStage, pm, extraFields);
+        await savePMData(selectedProject.id, targetStage, pm);
     };
 
-    // Convert Accepted AI Proposal into a Formal Contract on this Project/Lead
+    // Convert Accepted AI Proposal into a Formal Contract document on this Project/Lead
+    // (Does NOT change Total Price / Balance — those only change when user manually enters Contract Amount in the Contract tab!)
     const handleAIConvertToContract = async (saved: SavedProposalFull) => {
         if (!selectedProject) return;
         const today = new Date().toISOString().split('T')[0];
@@ -1394,8 +1389,6 @@ const Schedule: React.FC<ScheduleProps> = ({
             scope: saved.scopeOfWork,
             price: saved.totalPrice,
             status: 'Accepted',
-            approvedDate: today,
-            approvedAmount: saved.totalPrice,
             aiProposalId: saved.id,
             docType: 'contract',
             division: saved.division,
@@ -1408,8 +1401,8 @@ const Schedule: React.FC<ScheduleProps> = ({
         pm.contract = {
             ...pm.contract,
             number: saved.proposalNumber,
-            date: today,
-            amount: saved.totalPrice,
+            date: pm.contract?.date || today,
+            amount: pm.checklist?.signContract ? (pm.contract?.amount || selectedProject.totalAmount || 0) : 0,
             signed: pm.contract?.signed || false,
             notes: saved.projectTitle,
             aiProposalId: saved.id
@@ -1420,26 +1413,14 @@ const Schedule: React.FC<ScheduleProps> = ({
         };
         pm = logActivity(
             pm,
-            `Client Accepted! Converted Proposal into Formal Contract ${saved.proposalNumber} ($${(saved.totalPrice || 0).toLocaleString()})`
+            `Generated Contract document ${saved.proposalNumber} from Proposal (Total Price stays $${(selectedProject.totalAmount || 0).toLocaleString()} until manually entered in Contract tab)`
         );
 
         const currentStage = selectedProject.pipelineStage || 'NEW LEAD';
         const earlyStages = ['NEW LEAD', 'AWAITING PROPOSAL', 'SITE VISIT', 'PROPOSAL', 'OSCAR APPROVED', 'PROPOSAL SENT'];
         const targetStage = earlyStages.includes(currentStage) ? 'APPROVED' : currentStage;
 
-        const extraFields: Partial<Project> = {};
-        if (saved.totalPrice > 0) {
-            extraFields.totalAmount = saved.totalPrice;
-            extraFields.balance = Math.max(0, saved.totalPrice - (selectedProject.paidAmount || 0));
-        }
-
-        setApprovalForm(prev => ({
-            ...prev,
-            approvedDate: today,
-            approvedAmount: saved.totalPrice || prev.approvedAmount
-        }));
-
-        await savePMData(selectedProject.id, targetStage, pm, extraFields);
+        await savePMData(selectedProject.id, targetStage, pm);
     };
 
     // Export Proposal PDF & Save in virtual Google Drive
@@ -1574,18 +1555,29 @@ const Schedule: React.FC<ScheduleProps> = ({
             status: 'Accepted'
         };
 
+        pm.contract = {
+            ...pm.contract,
+            date: approvalForm.approvedDate,
+            amount: approvalForm.approvedAmount,
+            signed: true
+        };
+
         pm.checklist = {
             ...pm.checklist,
             signContract: true
         };
 
-        pm = logActivity(pm, `Proposal APPROVED! Contract signed by ${approvalForm.signature}. Approved Amount: $${approvalForm.approvedAmount}`);
+        pm = logActivity(pm, `Contract registered manually by ${approvalForm.signature || 'Admin'}. Contract Amount: $${approvalForm.approvedAmount}`);
 
-        // Update global project amounts in DB
+        // Update global project amounts in DB ONLY when user manually submits the Contract tab
+        const paidTotal = Math.max(
+            selectedProject.paidAmount || 0,
+            approvalForm.depositReceived ? approvalForm.depositRequired : 0
+        );
         const extraFields = {
             totalAmount: approvalForm.approvedAmount,
-            balance: approvalForm.approvedAmount - (approvalForm.depositReceived ? approvalForm.depositRequired : 0),
-            paidAmount: approvalForm.depositReceived ? approvalForm.depositRequired : 0,
+            balance: Math.max(0, approvalForm.approvedAmount - paidTotal),
+            paidAmount: paidTotal,
             status: 'In Progress' as const // change from Draft to In Progress
         };
 
