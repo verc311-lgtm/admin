@@ -30,7 +30,7 @@ export function isImageFileItem(item?: { name?: string; mimeType?: string; url?:
     if (!item) return false;
     if (item.mimeType && item.mimeType.toLowerCase().startsWith('image/')) return true;
     const target = `${item.name || ''} ${item.url || ''}`.toLowerCase();
-    if (target.includes('data:image/')) return true;
+    if (target.includes('data:image/') || target.includes('drive.google.com/thumbnail')) return true;
     return /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)(\?|$|\s)/i.test(target);
 }
 

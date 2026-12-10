@@ -30,7 +30,9 @@ import {
     extractDriveFolderId,
     callDriveBridge,
     testDriveBridgeConnection,
+    listDriveProjectFiles,
     applyDriveSyncResults,
+    mergeDriveListedFiles,
     GOOGLE_APPS_SCRIPT_SOURCE
 } from '../utils/googleDriveBridge';
 
@@ -461,6 +463,8 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [isUploadingFiles, setIsUploadingFiles] = useState(false);
     const [uploadProgressText, setUploadProgressText] = useState('');
     const [isSyncingDrive, setIsSyncingDrive] = useState(false);
+    const [driveSyncBanner, setDriveSyncBanner] = useState<string>('');
+    const autoPulledDriveProjectsRef = useRef<Set<string>>(new Set());
     const [driveTestState, setDriveTestState] = useState<{ status: 'idle' | 'testing' | 'ok' | 'error'; message: string; folderUrl?: string }>({ status: 'idle', message: '' });
     const [copiedAppsScript, setCopiedAppsScript] = useState(false);
     const [lightboxState, setLightboxState] = useState<{ items: ProjectFileItem[]; index: number } | null>(null);
@@ -1844,56 +1848,130 @@ const Schedule: React.FC<ScheduleProps> = ({
         });
     };
 
-    const handleSyncProjectToDrive = async () => {
+    const handleSyncProjectToDrive = async (silentAutoPull = false) => {
         if (!selectedProject) return;
         if (!isGoogleAppsScriptUrl(zapierWebhookUrl)) {
-            setShowSettings(true);
-            alert('Configura primero tu URL de Google Apps Script en "⚙️ Google Drive" para sincronizar directamente sin Make.com.');
+            if (!silentAutoPull) {
+                setShowSettings(true);
+                alert('Configura primero tu URL de Google Apps Script en "⚙️ Google Drive".');
+            }
             return;
         }
         setIsSyncingDrive(true);
+        setDriveSyncBanner(silentAutoPull ? 'Buscando archivos existentes en Google Drive...' : 'Sincronizando archivos con Google Drive...');
         try {
             let pm = getPMData(selectedProject);
-            const unsynced = (pm.files || []).filter(f => !f.syncedToDrive && f.url && f.url !== '#');
-            const bridgeResp = await callDriveBridge(zapierWebhookUrl, {
-                action: 'UPLOAD_FILES',
-                folderName: pm.address || selectedProject.client,
-                projectId: selectedProject.id,
-                customerName: selectedProject.client,
-                address: pm.address || selectedProject.name,
+            let changed = false;
+            let pulledCount = 0;
+            let pushedCount = 0;
+
+            // STEP 1: PULL existing files & photos FROM Google Drive folder (2-way sync!)
+            const listResp = await listDriveProjectFiles(zapierWebhookUrl, {
                 driveFolderId: pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl) || '',
-                driveFolderUrl: pm.driveFolderUrl || '',
-                folder: 'Photos & Videos',
-                photoCount: unsynced.length,
-                photos: unsynced.map((f, idx) => ({
-                    id: f.id,
-                    index: idx + 1,
-                    name: f.name,
-                    url: f.url,
-                    folder: f.folder,
-                    size: f.size,
-                    mimeType: f.mimeType || 'image/jpeg'
-                }))
+                folderName: pm.address || selectedProject.client,
+                address: pm.address || selectedProject.name,
+                customerName: selectedProject.client,
+                projectId: selectedProject.id
             });
 
-            if (bridgeResp.ok) {
-                if (bridgeResp.driveFolderId) pm.driveFolderId = bridgeResp.driveFolderId;
-                if (bridgeResp.driveFolderUrl) pm.driveFolderUrl = bridgeResp.driveFolderUrl;
-                if (unsynced.length > 0) {
-                    pm.files = applyDriveSyncResults(pm.files || [], unsynced, bridgeResp);
+            if (listResp.ok && listResp.found && Array.isArray(listResp.files)) {
+                if (listResp.driveFolderId && listResp.driveFolderId !== pm.driveFolderId) {
+                    pm.driveFolderId = listResp.driveFolderId;
+                    changed = true;
                 }
-                pm = logActivity(pm, `Synced project folder & ${bridgeResp.uploadedCount || 0} file(s) directly to Google Drive`);
+                if (listResp.driveFolderUrl && listResp.driveFolderUrl !== pm.driveFolderUrl) {
+                    pm.driveFolderUrl = listResp.driveFolderUrl;
+                    changed = true;
+                }
+                const { merged, addedCount } = mergeDriveListedFiles(pm.files || [], listResp.files);
+                if (addedCount > 0 || merged.length !== (pm.files || []).length) {
+                    pm.files = merged;
+                    pulledCount = addedCount;
+                    changed = true;
+                } else {
+                    // Still refresh linked driveFileIds if matched by name
+                    const linkedChanges = merged.some((m, idx) => m.driveFileId !== (pm.files || [])[idx]?.driveFileId);
+                    if (linkedChanges) {
+                        pm.files = merged;
+                        changed = true;
+                    }
+                }
+            } else if (!silentAutoPull && listResp.ok && listResp.found === undefined && listResp.files === undefined) {
+                setDriveSyncBanner('Actualiza tu Google Apps Script a la versión v2 (Copy Script Code → New version) para leer archivos existentes de Drive.');
+                return;
+            }
+
+            // STEP 2: PUSH any unsynced app files UP to Google Drive (only on manual sync or when there are unsynced files)
+            const unsynced = (pm.files || []).filter(f => !f.syncedToDrive && f.url && f.url !== '#');
+            if (!silentAutoPull && (unsynced.length > 0 || !pm.driveFolderUrl)) {
+                const pushResp = await callDriveBridge(zapierWebhookUrl, {
+                    action: 'UPLOAD_FILES',
+                    folderName: pm.address || selectedProject.client,
+                    projectId: selectedProject.id,
+                    customerName: selectedProject.client,
+                    address: pm.address || selectedProject.name,
+                    driveFolderId: pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl) || '',
+                    driveFolderUrl: pm.driveFolderUrl || '',
+                    folder: 'Photos & Videos',
+                    photoCount: unsynced.length,
+                    photos: unsynced.map((f, idx) => ({
+                        id: f.id,
+                        index: idx + 1,
+                        name: f.name,
+                        url: f.url,
+                        folder: f.folder,
+                        size: f.size,
+                        mimeType: f.mimeType || 'image/jpeg'
+                    }))
+                });
+
+                if (pushResp.ok) {
+                    if (pushResp.driveFolderId) { pm.driveFolderId = pushResp.driveFolderId; changed = true; }
+                    if (pushResp.driveFolderUrl) { pm.driveFolderUrl = pushResp.driveFolderUrl; changed = true; }
+                    if (unsynced.length > 0) {
+                        pm.files = applyDriveSyncResults(pm.files || [], unsynced, pushResp);
+                        pushedCount = pushResp.uploadedCount || unsynced.length;
+                        changed = true;
+                    }
+                }
+            }
+
+            if (changed) {
+                if (pulledCount > 0 || pushedCount > 0) {
+                    pm = logActivity(pm, `Google Drive Sync: imported ${pulledCount} file(s) from Drive, uploaded ${pushedCount} file(s) to Drive`);
+                }
                 await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
-                alert(`✓ Sincronizado en Google Drive (${bridgeResp.uploadedCount || 0} archivo(s) nuevos).`);
+            }
+
+            if (pulledCount > 0 || pushedCount > 0) {
+                setDriveSyncBanner(`✓ Sincronizado: ${pulledCount} traído(s) de Drive, ${pushedCount} subido(s) a Drive.`);
+            } else if (listResp.found) {
+                setDriveSyncBanner(`✓ Carpeta "${listResp.folderName || 'Drive'}" sincronizada (${listResp.fileCount || 0} archivo(s) en Drive).`);
+            } else if (!silentAutoPull) {
+                setDriveSyncBanner('✓ Carpeta lista en Google Drive (sin archivos nuevos pendientes).');
             } else {
-                alert(`Error al sincronizar con Google Drive: ${bridgeResp.error || 'Verifica la URL del Apps Script.'}`);
+                setDriveSyncBanner('');
             }
         } catch (err: any) {
-            alert(`Error de conexión con Google Drive: ${err?.message || 'Intenta nuevamente.'}`);
+            if (!silentAutoPull) {
+                setDriveSyncBanner(`Error al sincronizar con Google Drive: ${err?.message || 'Intenta nuevamente.'}`);
+            } else {
+                setDriveSyncBanner('');
+            }
         } finally {
             setIsSyncingDrive(false);
         }
     };
+
+    // Auto-pull existing Google Drive files once when opening the Files tab of any project!
+    useEffect(() => {
+        if (projectDetailTab !== 'Files' || !selectedProject) return;
+        setDriveSyncBanner('');
+        if (!isGoogleAppsScriptUrl(zapierWebhookUrl)) return;
+        if (autoPulledDriveProjectsRef.current.has(selectedProject.id)) return;
+        autoPulledDriveProjectsRef.current.add(selectedProject.id);
+        handleSyncProjectToDrive(true);
+    }, [projectDetailTab, selectedProject?.id, zapierWebhookUrl]);
 
     const handleTestDriveBridge = async () => {
         if (!zapierWebhookUrl.trim()) {
@@ -3944,11 +4022,11 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                         <button
                                                             type="button"
                                                             disabled={isSyncingDrive}
-                                                            onClick={handleSyncProjectToDrive}
+                                                            onClick={() => handleSyncProjectToDrive(false)}
                                                             className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm"
                                                         >
-                                                            {isSyncingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                                                            {isSyncingDrive ? 'Syncing Drive...' : 'Sync to Drive'}
+                                                            {isSyncingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+                                                            {isSyncingDrive ? 'Syncing Drive...' : 'Sync Drive (Pull & Push)'}
                                                         </button>
                                                     )}
                                                     {pm.driveFolderUrl ? (
@@ -3987,6 +4065,20 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                     )}
                                                 </div>
                                             </div>
+
+                                            {/* Live Google Drive 2-Way Sync Status Banner */}
+                                            {driveSyncBanner && (
+                                                <div className={`rounded-xl px-3.5 py-2 text-xs font-bold flex items-center gap-2 border ${
+                                                    driveSyncBanner.startsWith('✓')
+                                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                                        : driveSyncBanner.startsWith('Error') || driveSyncBanner.startsWith('Actualiza')
+                                                            ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                                            : 'bg-cyan-50 border-cyan-200 text-cyan-800'
+                                                }`}>
+                                                    {isSyncingDrive && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+                                                    <span>{driveSyncBanner}</span>
+                                                </div>
+                                            )}
 
                                             {/* Inline Google Drive URL Editor */}
                                             {editingDriveLink && (
@@ -4097,7 +4189,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                                         </div>
                                                                         <div className="flex items-center gap-1 shrink-0">
                                                                             <a
-                                                                                href={photo.url}
+                                                                                href={photo.driveFileUrl || photo.url}
                                                                                 target="_blank"
                                                                                 rel="noopener noreferrer"
                                                                                 className="p-1.5 rounded-lg hover:bg-cyan-50 text-slate-400 hover:text-cyan-600"
@@ -4175,8 +4267,8 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                                     folderFiles.map(f => (
                                                                         <div key={f.id} className="flex items-center justify-between gap-2 bg-white border border-slate-100 rounded-lg px-2 py-1">
                                                                             <a
-                                                                                href={f.url}
-                                                                                target={f.url !== '#' ? '_blank' : undefined}
+                                                                                href={f.driveFileUrl || f.url}
+                                                                                target={(f.driveFileUrl || f.url) !== '#' ? '_blank' : undefined}
                                                                                 rel="noopener noreferrer"
                                                                                 className="text-cyan-700 font-bold truncate hover:underline"
                                                                                 title={`${f.name} (${f.size})`}
@@ -5531,7 +5623,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                             </div>
                             <div className="flex items-center gap-2">
                                 <a
-                                    href={currentPhoto.url}
+                                    href={currentPhoto.driveFileUrl || currentPhoto.url}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="bg-white/10 hover:bg-white/20 text-white px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
