@@ -53,6 +53,30 @@ function doPost(e) {
       return jsonResponse({ ok: true, action: 'DELETE_FILE', deleted: deleted });
     }
 
+    // ── LIST_ALL_FOLDERS: Fast 1-call index of all existing project folders in Drive ──
+    if (action === 'LIST_ALL_FOLDERS') {
+      var rootIndex = getRootFolder_();
+      var folderList = [];
+      var itAll = rootIndex.getFolders();
+      while (itAll.hasNext() && folderList.length < 500) {
+        var fld = itAll.next();
+        if (fld.isTrashed()) continue;
+        folderList.push({
+          driveFolderId: fld.getId(),
+          folderName: fld.getName(),
+          driveFolderUrl: fld.getUrl()
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        version: '2.1',
+        action: 'LIST_ALL_FOLDERS',
+        rootFolderName: rootIndex.getName(),
+        folderCount: folderList.length,
+        folders: folderList
+      });
+    }
+
     // ── LIST_FILES: Pull existing files & photos from Google Drive into the App ──
     if (action === 'LIST_FILES') {
       var rootForList = getRootFolder_();

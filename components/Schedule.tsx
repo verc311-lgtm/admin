@@ -31,6 +31,8 @@ import {
     callDriveBridge,
     testDriveBridgeConnection,
     listDriveProjectFiles,
+    listAllDriveFolders,
+    matchProjectToDriveFolder,
     applyDriveSyncResults,
     mergeDriveListedFiles,
     GOOGLE_APPS_SCRIPT_SOURCE
@@ -464,6 +466,8 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [uploadProgressText, setUploadProgressText] = useState('');
     const [isSyncingDrive, setIsSyncingDrive] = useState(false);
     const [driveSyncBanner, setDriveSyncBanner] = useState<string>('');
+    const [isBulkSyncingDrive, setIsBulkSyncingDrive] = useState(false);
+    const [bulkDriveStatus, setBulkDriveStatus] = useState<string>('');
     const autoPulledDriveProjectsRef = useRef<Set<string>>(new Set());
     const [driveTestState, setDriveTestState] = useState<{ status: 'idle' | 'testing' | 'ok' | 'error'; message: string; folderUrl?: string }>({ status: 'idle', message: '' });
     const [copiedAppsScript, setCopiedAppsScript] = useState(false);
@@ -1963,6 +1967,98 @@ const Schedule: React.FC<ScheduleProps> = ({
         }
     };
 
+    // Bulk-import existing files & photos from Google Drive for ALL projects in the repository
+    const handleBulkSyncAllProjectsFromDrive = async () => {
+        if (!isGoogleAppsScriptUrl(zapierWebhookUrl)) {
+            setShowSettings(true);
+            setBulkDriveStatus('Configura primero tu URL de Google Apps Script en "⚙️ Google Drive".');
+            return;
+        }
+        setIsBulkSyncingDrive(true);
+        setBulkDriveStatus('Leyendo lista de carpetas en Google Drive...');
+        try {
+            const indexResp = await listAllDriveFolders(zapierWebhookUrl);
+            if (!indexResp.ok) {
+                setBulkDriveStatus(`Error al leer Google Drive: ${indexResp.error || 'Verifica permisos del script.'}`);
+                return;
+            }
+            if (!Array.isArray(indexResp.folders)) {
+                setBulkDriveStatus('⚠️ Tu Google Apps Script sigue ejecutando la Versión 1. Abre script.google.com, pega el Script v2 (botón Copy Script Code en ⚙️ Google Drive) y haz: Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy.');
+                return;
+            }
+
+            const matchedPairs = projects
+                .map((p) => {
+                    const pm = getPMData(p);
+                    const folder = matchProjectToDriveFolder(
+                        {
+                            id: p.id,
+                            client: p.client,
+                            name: p.name,
+                            address: pm.address || p.name,
+                            driveFolderId: pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl)
+                        },
+                        indexResp.folders!
+                    );
+                    return folder ? { project: p, pm, folder } : null;
+                })
+                .filter(Boolean) as { project: Project; pm: ProjectPMData; folder: { driveFolderId: string; folderName: string; driveFolderUrl: string } }[];
+
+            if (matchedPairs.length === 0) {
+                setBulkDriveStatus(`Se encontraron ${indexResp.folders.length} carpeta(s) en "${indexResp.rootFolderName || 'Google Drive'}", pero ninguna coincidió con los nombres/direcciones de los proyectos actuales.`);
+                return;
+            }
+
+            let processed = 0;
+            let totalImportedFiles = 0;
+            let updatedProjects = 0;
+
+            // Process 3 matched projects at a time to stay fast without hitting Apps Script rate limits
+            for (let i = 0; i < matchedPairs.length; i += 3) {
+                const batch = matchedPairs.slice(i, i + 3);
+                setBulkDriveStatus(`Importando archivos de Drive (${Math.min(i + batch.length, matchedPairs.length)} / ${matchedPairs.length} proyectos encontrados)...`);
+                await Promise.allSettled(
+                    batch.map(async ({ project, pm, folder }) => {
+                        const listResp = await listDriveProjectFiles(zapierWebhookUrl, {
+                            driveFolderId: folder.driveFolderId,
+                            folderName: folder.folderName,
+                            address: pm.address || project.name,
+                            customerName: project.client,
+                            projectId: project.id
+                        });
+                        processed++;
+                        if (listResp.ok && listResp.found && Array.isArray(listResp.files)) {
+                            const { merged, addedCount } = mergeDriveListedFiles(pm.files || [], listResp.files);
+                            const needsLinkUpdate = pm.driveFolderId !== folder.driveFolderId || pm.driveFolderUrl !== folder.driveFolderUrl;
+                            if (addedCount > 0 || needsLinkUpdate) {
+                                const updatedPM: ProjectPMData = {
+                                    ...pm,
+                                    driveFolderId: folder.driveFolderId,
+                                    driveFolderUrl: folder.driveFolderUrl,
+                                    files: merged
+                                };
+                                if (onUpdateProjectPM) {
+                                    await onUpdateProjectPM(project.id, project.pipelineStage || 'NEW LEAD', JSON.stringify(updatedPM));
+                                }
+                                totalImportedFiles += addedCount;
+                                updatedProjects++;
+                            }
+                            autoPulledDriveProjectsRef.current.add(project.id);
+                        }
+                    })
+                );
+            }
+
+            setBulkDriveStatus(
+                `✓ Sincronización completa: ${matchedPairs.length} carpeta(s) vinculadas en "${indexResp.rootFolderName || 'Google Drive'}", ${totalImportedFiles} archivo(s) nuevos importados en ${updatedProjects} proyecto(s).`
+            );
+        } catch (err: any) {
+            setBulkDriveStatus(`Error al importar desde Google Drive: ${err?.message || 'Intenta nuevamente.'}`);
+        } finally {
+            setIsBulkSyncingDrive(false);
+        }
+    };
+
     // Auto-pull existing Google Drive files once when opening the Files tab of any project!
     useEffect(() => {
         if (projectDetailTab !== 'Files' || !selectedProject) return;
@@ -3101,12 +3197,34 @@ const Schedule: React.FC<ScheduleProps> = ({
             {/* 6. FILES VIEW (VIRTUAL GOOGLE DRIVE DIRECTORY) */}
             {subView === 'Files' && (
                 <div className="bg-white border border-slate-100 rounded-3xl p-5 shadow-sm space-y-4">
-                    <div className="flex justify-between items-center">
+                    <div className="flex flex-wrap justify-between items-center gap-3">
                         <div>
                             <h3 className="font-extrabold text-sm text-[#0a192f] uppercase tracking-wide">Google Drive Projects Repository</h3>
-                            <p className="text-[10px] text-slate-400 mt-0.5">Directory root: `Projects /` containing subfolders for each customer project.</p>
+                            <p className="text-[10px] text-slate-400 mt-0.5">Sincroniza todas tus carpetas y archivos existentes en Google Drive directamente a la app.</p>
                         </div>
+                        <button
+                            type="button"
+                            disabled={isBulkSyncingDrive}
+                            onClick={handleBulkSyncAllProjectsFromDrive}
+                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-md active:scale-95 transition-all"
+                        >
+                            {isBulkSyncingDrive ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                            {isBulkSyncingDrive ? 'Syncing All from Drive...' : 'Sync All from Google Drive'}
+                        </button>
                     </div>
+
+                    {bulkDriveStatus && (
+                        <div className={`rounded-2xl px-4 py-3 text-xs font-bold border flex items-center gap-2 ${
+                            bulkDriveStatus.startsWith('✓')
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : bulkDriveStatus.startsWith('⚠️') || bulkDriveStatus.startsWith('Error')
+                                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                    : 'bg-cyan-50 border-cyan-200 text-cyan-800'
+                        }`}>
+                            {isBulkSyncingDrive && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
+                            <span>{bulkDriveStatus}</span>
+                        </div>
+                    )}
 
                     <div className="border border-slate-100 rounded-2xl overflow-hidden divide-y divide-slate-100">
                         {projects.map(p => {

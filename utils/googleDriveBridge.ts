@@ -48,6 +48,8 @@ export interface DriveBridgeResponse {
     }[];
     fileCount?: number;
     files?: DriveBridgeListedFile[];
+    folderCount?: number;
+    folders?: { driveFolderId: string; folderName: string; driveFolderUrl: string }[];
     error?: string;
 }
 
@@ -113,6 +115,8 @@ export async function callDriveBridge(
                 uploadedFiles: parsed.uploadedFiles,
                 fileCount: parsed.fileCount,
                 files: Array.isArray(parsed.files) ? parsed.files : undefined,
+                folderCount: parsed.folderCount,
+                folders: Array.isArray(parsed.folders) ? parsed.folders : undefined,
                 error: parsed.error
             };
         } catch {
@@ -161,6 +165,61 @@ export async function listDriveProjectFiles(
         action: 'LIST_FILES',
         ...params
     });
+}
+
+export async function listAllDriveFolders(endpointUrl: string): Promise<DriveBridgeResponse> {
+    if (!isGoogleAppsScriptUrl(endpointUrl)) {
+        return { ok: false, error: 'Google Apps Script URL required to read Drive folders.' };
+    }
+    return callDriveBridge(endpointUrl, { action: 'LIST_ALL_FOLDERS' });
+}
+
+function normalizeFolderMatch(str?: string): string {
+    return String(str || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\b(rd|road|st|street|ave|avenue|dr|drive|ln|lane|ct|court|blvd|va|virginia)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+export function matchProjectToDriveFolder(
+    project: { id: string; client?: string; name?: string; address?: string; driveFolderId?: string },
+    folders: { driveFolderId: string; folderName: string; driveFolderUrl: string }[]
+): { driveFolderId: string; folderName: string; driveFolderUrl: string } | null {
+    if (!folders.length) return null;
+    if (project.driveFolderId) {
+        const direct = folders.find(f => f.driveFolderId === project.driveFolderId);
+        if (direct) return direct;
+    }
+
+    const addr = project.address || project.name || '';
+    const normAddr = normalizeFolderMatch(addr);
+    const normStreet = normalizeFolderMatch(addr.split(',')[0]);
+    const normClient = normalizeFolderMatch(project.client);
+    const normId = normalizeFolderMatch(project.id);
+    const tokens = normStreet ? normStreet.split(' ').filter(Boolean) : [];
+    const streetKey = tokens.length >= 2 ? `${tokens[0]} ${tokens[1]}` : normStreet;
+
+    let best: { driveFolderId: string; folderName: string; driveFolderUrl: string } | null = null;
+    let bestScore = 0;
+
+    for (const fl of folders) {
+        const fn = normalizeFolderMatch(fl.folderName);
+        if (!fn) continue;
+        let score = 0;
+        if (normAddr && fn === normAddr) score = 100;
+        else if (normStreet && normStreet.length >= 5 && (fn === normStreet || fn.includes(normStreet) || normStreet.includes(fn))) score = 90;
+        else if (normId && normId.length >= 6 && fn.includes(normId)) score = 88;
+        else if (streetKey && streetKey.length >= 5 && /^\d+/.test(streetKey) && fn.includes(streetKey)) score = 82;
+        else if (normClient && normClient.length >= 4 && (fn === normClient || fn.includes(normClient))) score = 75;
+
+        if (score > bestScore) {
+            bestScore = score;
+            best = fl;
+        }
+    }
+    return bestScore >= 75 ? best : null;
 }
 
 /**
@@ -292,6 +351,18 @@ function doPost(e) {
         try { DriveApp.getFileById(payload.driveFileId).setTrashed(true); deleted = true; } catch (err) {}
       }
       return jsonResponse({ ok: true, deleted: deleted });
+    }
+
+    if (action === 'LIST_ALL_FOLDERS') {
+      var rootIndex = getRootFolder_();
+      var folderList = [];
+      var itAll = rootIndex.getFolders();
+      while (itAll.hasNext() && folderList.length < 500) {
+        var fld = itAll.next();
+        if (fld.isTrashed()) continue;
+        folderList.push({ driveFolderId: fld.getId(), folderName: fld.getName(), driveFolderUrl: fld.getUrl() });
+      }
+      return jsonResponse({ ok: true, version: '2.1', action: 'LIST_ALL_FOLDERS', rootFolderName: rootIndex.getName(), folderCount: folderList.length, folders: folderList });
     }
 
     if (action === 'LIST_FILES') {
