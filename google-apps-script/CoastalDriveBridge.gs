@@ -24,7 +24,7 @@
 
 // OPCIONAL: Pega aquí el ID de tu carpeta raíz en Google Drive (lo que va después de /folders/ en la URL)
 // Ejemplo: var ROOT_FOLDER_ID = '1AbCdEfGhIjKlMnOpQrStUvWxYz';
-var ROOT_FOLDER_ID = '';
+var ROOT_FOLDER_ID = '14Jit1twwQItuKfXmKmm7bOvQU8zAix9p';
 
 // Nombre automático si ROOT_FOLDER_ID está vacío:
 var DEFAULT_ROOT_FOLDER_NAME = 'Coastal VA Projects';

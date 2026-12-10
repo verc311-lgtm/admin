@@ -3,6 +3,7 @@ import Sidebar from './components/Sidebar.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { User, Project, Payment, Invoice, View, Expense, ExpenseCategory, Crew, Assignment, Division, getProjectDivision, UserPermissions, UserPermissionsMap, getEffectiveUserPermissions } from './types.ts';
 import { HardDrive, ShieldCheck, Menu, RotateCw, Anchor, RefreshCw } from 'lucide-react';
+import { DEFAULT_GOOGLE_DRIVE_BRIDGE_URL } from './utils/googleDriveBridge';
 import { supabase } from './src/supabaseClient';
 
 // Code-split heavy views so initial app boot downloads ~75% less JavaScript!
@@ -314,7 +315,7 @@ const App: React.FC = () => {
   const [users, setUsers] = useState<User[]>(() => initialCacheRef.current?.users || []);
   const [crews, setCrews] = useState<Crew[]>(() => initialCacheRef.current?.crews || []);
   const [assignments, setAssignments] = useState<Assignment[]>(() => initialCacheRef.current?.assignments || []);
-  const [zapierWebhookUrl, setZapierWebhookUrl] = useState(() => localStorage.getItem('zapier_webhook_url') || '');
+  const [zapierWebhookUrl, setZapierWebhookUrl] = useState(() => localStorage.getItem('zapier_webhook_url') || DEFAULT_GOOGLE_DRIVE_BRIDGE_URL);
 
   // Concurrency lock & debounce refs to prevent overlapping DB query storms!
   const isFetchingRef = useRef(false);
@@ -460,9 +461,9 @@ const App: React.FC = () => {
 
       if (settingsData) {
         const webhookSetting = settingsData.find((s: any) => s.key === 'zapier_webhook_url');
-        if (webhookSetting) {
-          setZapierWebhookUrl(webhookSetting.value || '');
-          localStorage.setItem('zapier_webhook_url', webhookSetting.value || '');
+        if (webhookSetting && webhookSetting.value) {
+          setZapierWebhookUrl(webhookSetting.value);
+          localStorage.setItem('zapier_webhook_url', webhookSetting.value);
         }
         const permsSetting = settingsData.find((s: any) => s.key === 'user_permissions_map');
         if (permsSetting && permsSetting.value) {

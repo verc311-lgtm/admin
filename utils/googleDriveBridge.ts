@@ -1,5 +1,8 @@
 import { ProjectFileItem } from './mediaStorage';
 
+export const DEFAULT_GOOGLE_DRIVE_BRIDGE_URL =
+    'https://script.google.com/macros/s/AKfycby4bt3bE9Pt7gIHIbzIgYkXEecOHmFFw7W2T652UUMkgawkEK5J_WSpzLL95TbBsOQm/exec';
+
 export interface DriveBridgeFilePayload {
     id?: string;
     index?: number;
@@ -147,7 +150,7 @@ export function applyDriveSyncResults(
 export const GOOGLE_APPS_SCRIPT_SOURCE = `// COASTAL VA — GOOGLE DRIVE DIRECT BRIDGE (Gratis, sin Make.com)
 // Opcional: pega el ID de tu carpeta raíz de Google Drive (lo que va después de /folders/ en la URL).
 // Si lo dejas vacío "", se creará/usará automáticamente "Coastal VA Projects" en tu Drive.
-var ROOT_FOLDER_ID = '';
+var ROOT_FOLDER_ID = '14Jit1twwQItuKfXmKmm7bOvQU8zAix9p';
 var DEFAULT_ROOT_FOLDER_NAME = 'Coastal VA Projects';
 var DEFAULT_SUBFOLDERS = ['Photos & Videos', 'proposal', 'Contract & CO', 'Invoices'];
 

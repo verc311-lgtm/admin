@@ -25,6 +25,7 @@ import {
     savePhotosWebhookUrlToCloud
 } from '../utils/mediaStorage';
 import {
+    DEFAULT_GOOGLE_DRIVE_BRIDGE_URL,
     isGoogleAppsScriptUrl,
     extractDriveFolderId,
     callDriveBridge,
@@ -433,8 +434,8 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [projectSearchQuery, setProjectSearchQuery] = useState('');
     const [showProjectSearchDropdown, setShowProjectSearchDropdown] = useState(false);
 
-    // Webhook Settings
-    const [zapierWebhookUrl, setZapierWebhookUrl] = useState(() => propWebhookUrl || localStorage.getItem('zapier_webhook_url') || '');
+    // Webhook / Direct Google Drive Bridge Settings (global via Supabase cva_settings for all users)
+    const [zapierWebhookUrl, setZapierWebhookUrl] = useState(() => propWebhookUrl || localStorage.getItem('zapier_webhook_url') || DEFAULT_GOOGLE_DRIVE_BRIDGE_URL);
     const [photosWebhookUrl, setPhotosWebhookUrl] = useState(() => getCachedPhotosWebhookUrl());
 
     React.useEffect(() => {
@@ -1126,8 +1127,8 @@ const Schedule: React.FC<ScheduleProps> = ({
             extraFields.status = 'Draft';
         }
 
-        // Trigger Webhook to Zapier in the background automatically (ONLY for Zapier tasks, NEVER for Make Google Drive creation)
-        if (zapierWebhookUrl && !zapierWebhookUrl.includes('make.com')) {
+        // Trigger Webhook to Zapier in the background automatically (ONLY for Zapier tasks, NEVER for Make or Google Apps Script Drive creation)
+        if (zapierWebhookUrl && !zapierWebhookUrl.includes('make.com') && !isGoogleAppsScriptUrl(zapierWebhookUrl)) {
             const payload = {
                 projectId: project.id,
                 customerName: project.client,
@@ -1175,8 +1176,8 @@ const Schedule: React.FC<ScheduleProps> = ({
             estimatedEndDate: dragVisitForm.date
         };
 
-        // Trigger Webhook to Zapier/Make (ONLY for Zapier tasks, NEVER for Make Google Drive creation)
-        if (zapierWebhookUrl && !zapierWebhookUrl.includes('make.com')) {
+        // Trigger Webhook to Zapier (ONLY for Zapier tasks, NEVER for Make or Google Apps Script Drive creation)
+        if (zapierWebhookUrl && !zapierWebhookUrl.includes('make.com') && !isGoogleAppsScriptUrl(zapierWebhookUrl)) {
             const payload = {
                 projectId: draggedProject.id,
                 customerName: draggedProject.client,

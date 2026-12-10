@@ -242,8 +242,7 @@ export async function savePhotosWebhookUrlToCloud(url: string): Promise<void> {
     try {
         await supabase.from('cva_settings').upsert({
             key: PHOTOS_WEBHOOK_KEY,
-            value: trimmed,
-            updated_at: new Date().toISOString()
+            value: trimmed
         });
     } catch (err) {
         console.warn('Could not save photos webhook URL to cloud:', err);
