@@ -19,7 +19,7 @@ import {
     calculateFenceTakeoff
 } from '../utils/fencePricing';
 
-export type FenceStyle = 'wood' | 'vinyl' | 'chainlink' | 'aluminum' | 'demo';
+export type FenceStyle = 'wood' | 'vinyl' | 'chainlink' | 'aluminum' | 'custom' | 'demo';
 export type FenceWorkMode = 'new' | 'demo' | 'demo_and_build';
 
 export interface FenceLineElement {
@@ -157,7 +157,8 @@ const MATERIAL_STYLES: Record<Exclude<FenceStyle, 'demo'>, { name: string; short
     wood: { name: 'Wood', short: 'Wood', color: '#b45309', strokeWidth: 5 },
     vinyl: { name: 'Vinyl', short: 'Vinyl', color: '#0284c7', strokeWidth: 5 },
     chainlink: { name: 'Chain Link', short: 'Chain', color: '#475569', strokeWidth: 4, dash: '8 4' },
-    aluminum: { name: 'Aluminum', short: 'Alum', color: '#0f172a', strokeWidth: 4.5 }
+    aluminum: { name: 'Aluminum', short: 'Alum', color: '#0f172a', strokeWidth: 4.5 },
+    custom: { name: 'Custom Fence', short: 'Custom', color: '#0d9488', strokeWidth: 5 }
 };
 
 const WORK_MODE_META: Record<FenceWorkMode, { label: string; short: string; color: string }> = {
@@ -3175,23 +3176,23 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             </g>
 
                             {/* Material + Demo Dual-Color Legend */}
-                            <g transform={`translate(${CANVAS_W - 535}, ${CANVAS_H - 22})`} pointerEvents="none" opacity={0.95}>
-                                <rect x={0} y={-15} width={512} height={22} rx={6} fill="#ffffff" fillOpacity={0.95} stroke="#e2e8f0" />
+                            <g transform={`translate(${CANVAS_W - 600}, ${CANVAS_H - 22})`} pointerEvents="none" opacity={0.95}>
+                                <rect x={0} y={-15} width={578} height={22} rx={6} fill="#ffffff" fillOpacity={0.95} stroke="#e2e8f0" />
                                 {(Object.keys(MATERIAL_STYLES) as Exclude<FenceStyle, 'demo'>[]).map((st, idx) => (
-                                    <g key={st} transform={`translate(${12 + idx * 66}, -4)`}>
+                                    <g key={st} transform={`translate(${12 + idx * 67}, -4)`}>
                                         <line x1={0} y1={0} x2={14} y2={0} stroke={MATERIAL_STYLES[st].color} strokeWidth={3} strokeDasharray={MATERIAL_STYLES[st].dash} />
                                         <text x={18} y={3} fontSize={8.5} fontWeight="700" fill="#334155" fontFamily="system-ui, sans-serif">
                                             {MATERIAL_STYLES[st].short}
                                         </text>
                                     </g>
                                 ))}
-                                <g transform="translate(282, -4)">
+                                <g transform="translate(352, -4)">
                                     <line x1={0} y1={0} x2={16} y2={0} stroke="#dc2626" strokeWidth={3} strokeDasharray="4 3" />
                                     <text x={20} y={3} fontSize={8.5} fontWeight="800" fill="#dc2626" fontFamily="system-ui, sans-serif">
                                         Demo Only
                                     </text>
                                 </g>
-                                <g transform="translate(380, -4)">
+                                <g transform="translate(448, -4)">
                                     <line x1={0} y1={-1.5} x2={18} y2={-1.5} stroke="#9333ea" strokeWidth={3} />
                                     <line x1={0} y1={2} x2={18} y2={2} stroke="#dc2626" strokeWidth={1.8} strokeDasharray="3 2" />
                                     <text x={22} y={3} fontSize={8.5} fontWeight="800" fill="#7e22ce" fontFamily="system-ui, sans-serif">
@@ -3933,7 +3934,8 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                                             { name: 'Chain Link', k4: 'chainlink_4ft', k6: 'chainlink_6ft', k8: 'chainlink_8ft', dot: '#475569' },
                                             { name: 'Wood Fence', k4: 'wood_4ft', k6: 'wood_6ft', k8: 'wood_8ft', dot: '#b45309' },
                                             { name: 'Vinyl Fence', k4: 'vinyl_4ft', k6: 'vinyl_6ft', k8: 'vinyl_8ft', dot: '#0284c7' },
-                                            { name: 'Aluminum Fence', k4: 'aluminum_4ft', k6: 'aluminum_6ft', k8: 'aluminum_8ft', dot: '#0f172a' }
+                                            { name: 'Aluminum Fence', k4: 'aluminum_4ft', k6: 'aluminum_6ft', k8: 'aluminum_8ft', dot: '#0f172a' },
+                                            { name: 'Custom Fence', k4: 'custom_4ft', k6: 'custom_6ft', k8: 'custom_8ft', dot: '#0d9488' }
                                         ].map(row => (
                                             <tr key={row.name}>
                                                 <td className="px-3 py-2.5 font-black text-slate-800">

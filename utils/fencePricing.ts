@@ -2,7 +2,7 @@ import { supabase } from '../src/supabaseClient';
 import { PricingItem, getDefaultCatalog } from './pricingCalculator';
 
 export type FenceHeight = '4ft' | '6ft' | '8ft';
-export type FenceMaterialKey = 'wood' | 'vinyl' | 'chainlink' | 'aluminum';
+export type FenceMaterialKey = 'wood' | 'vinyl' | 'chainlink' | 'aluminum' | 'custom';
 
 export interface FenceRates {
     demo: number;
@@ -18,6 +18,9 @@ export interface FenceRates {
     aluminum_4ft: number;
     aluminum_6ft: number;
     aluminum_8ft: number;
+    custom_4ft: number;
+    custom_6ft: number;
+    custom_8ft: number;
     gate_single: number;
     gate_double: number;
 }
@@ -36,6 +39,9 @@ export const DEFAULT_FENCE_RATES: FenceRates = {
     aluminum_4ft: 33.00,
     aluminum_6ft: 42.00,
     aluminum_8ft: 52.00,
+    custom_4ft: 0,
+    custom_6ft: 0,
+    custom_8ft: 0,
     gate_single: 470.00,
     gate_double: 850.00,
 };
@@ -139,6 +145,27 @@ const RATE_CATALOG_SPECS: RateCatalogSpec[] = [
         defaultLabel: 'Aluminum Fence 8ft',
         unit: 'lf',
         match: (lbl, id) => id === 'aluminum_fence_8ft' || /aluminum.*8\s*ft/i.test(lbl)
+    },
+    {
+        rateKey: 'custom_4ft',
+        defaultId: 'custom_fence_4ft',
+        defaultLabel: 'Custom Fence 4ft',
+        unit: 'lf',
+        match: (lbl, id) => id === 'custom_fence_4ft' || /custom\s*fence.*4\s*ft/i.test(lbl)
+    },
+    {
+        rateKey: 'custom_6ft',
+        defaultId: 'custom_fence_6ft',
+        defaultLabel: 'Custom Fence 6ft',
+        unit: 'lf',
+        match: (lbl, id) => id === 'custom_fence_6ft' || /custom\s*fence.*6\s*ft/i.test(lbl)
+    },
+    {
+        rateKey: 'custom_8ft',
+        defaultId: 'custom_fence_8ft',
+        defaultLabel: 'Custom Fence 8ft',
+        unit: 'lf',
+        match: (lbl, id) => id === 'custom_fence_8ft' || /custom\s*fence.*8\s*ft/i.test(lbl)
     },
     {
         rateKey: 'gate_single',
@@ -391,14 +418,16 @@ const MATERIAL_LABELS: Record<FenceMaterialKey, string> = {
     wood: 'Wood Privacy Fence',
     vinyl: 'Vinyl Privacy Fence',
     chainlink: 'Chain Link Fence',
-    aluminum: 'Aluminum Fence'
+    aluminum: 'Aluminum Fence',
+    custom: 'Custom Fence'
 };
 
 const BAY_WIDTH_FT: Record<FenceMaterialKey, number> = {
     wood: 8,
     vinyl: 8,
     aluminum: 6,
-    chainlink: 10
+    chainlink: 10,
+    custom: 8
 };
 
 export const calculateFenceTakeoff = (
@@ -450,7 +479,7 @@ export const calculateFenceTakeoff = (
         }
 
         const mat: FenceMaterialKey =
-            el.style === 'vinyl' || el.style === 'chainlink' || el.style === 'aluminum' || el.style === 'wood'
+            el.style === 'vinyl' || el.style === 'chainlink' || el.style === 'aluminum' || el.style === 'wood' || el.style === 'custom'
                 ? el.style
                 : 'wood';
         const h: FenceHeight = el.heightFt === '4ft' || el.heightFt === '8ft' ? el.heightFt : '6ft';
@@ -720,6 +749,14 @@ export const calculateFenceTakeoff = (
                 qty: grp.panels,
                 unit: 'panels',
                 notes: '6ft bay spacing w/ brackets & screws'
+            });
+        } else if (grp.material === 'custom') {
+            materialList.push({
+                item: `Custom Fence Sections (${grp.heightFt})`,
+                specification: `8' Bays × ${grp.heightFt} High Custom Specification (${grp.totalLF} LF)`,
+                qty: grp.panels,
+                unit: 'panels',
+                notes: 'Custom fence style & hardware per project notes'
             });
         }
     }

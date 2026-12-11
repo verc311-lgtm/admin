@@ -108,6 +108,10 @@ export const FENCE_ITEMS: PricingItem[] = [
     { id: 'vinyl_fence_8ft', label: 'Vinyl Fence 8ft', price: 55.00, category: 'material', isDefault: false, unit: 'lf' },
     { id: 'aluminum_fence_4ft', label: 'Aluminum Fence 4ft', price: 33.00, category: 'material', isDefault: false, unit: 'lf' },
     { id: 'aluminum_fence_6ft', label: 'Aluminum Fence 6ft', price: 42.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'aluminum_fence_8ft', label: 'Aluminum Fence 8ft', price: 52.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'custom_fence_4ft', label: 'Custom Fence 4ft', price: 0.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'custom_fence_6ft', label: 'Custom Fence 6ft', price: 0.00, category: 'material', isDefault: false, unit: 'lf' },
+    { id: 'custom_fence_8ft', label: 'Custom Fence 8ft', price: 0.00, category: 'material', isDefault: false, unit: 'lf' },
     { id: 'gate_single', label: 'Gate Single', price: 470.00, category: 'material', isDefault: false, unit: 'fixed' },
     { id: 'gate_double', label: 'Gate Double', price: 850.00, category: 'material', isDefault: false, unit: 'fixed' },
 ];
