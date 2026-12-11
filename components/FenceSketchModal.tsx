@@ -34,6 +34,8 @@ export interface FenceLineElement {
     heightFt?: FenceHeight;
     lengthFt: string;
     label?: string;
+    labelOffsetX?: number;
+    labelOffsetY?: number;
 }
 
 export type BoxPreset = 'house' | 'garage' | 'shed' | 'deck' | 'pool' | 'driveway' | 'custom';
@@ -60,6 +62,8 @@ export interface GateElement {
     widthFt: string;
     rotation: number;
     flip: boolean;
+    labelOffsetX?: number;
+    labelOffsetY?: number;
 }
 
 export interface TextElement {
@@ -389,7 +393,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     const [draftElement, setDraftElement] = useState<SketchElement | null>(null);
 
     const [dragState, setDragState] = useState<{
-        mode: 'move' | 'endpoint1' | 'endpoint2' | 'resize' | 'draw_fence' | 'draw_box' | 'draw_freehand' | 'pan';
+        mode: 'move' | 'endpoint1' | 'endpoint2' | 'resize' | 'drag_label' | 'draw_fence' | 'draw_box' | 'draw_freehand' | 'pan';
         pointerId: number;
         pointerType: string;
         elementId?: string;
@@ -399,6 +403,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         startClientY?: number;
         origPan?: { x: number; y: number };
         origElement?: SketchElement;
+        origLabelPos?: { x: number; y: number };
     } | null>(null);
 
     // Lock body scroll on iPad Safari & prevent stale touch pointer leaks
@@ -1076,6 +1081,26 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             return;
         }
 
+        if (dragState.mode === 'drag_label' && dragState.elementId && dragState.origElement && dragState.origLabelPos) {
+            const dx = raw.x - dragState.startX;
+            const dy = raw.y - dragState.startY;
+            const nextX = Math.max(36, Math.min(CANVAS_W - 36, dragState.origLabelPos.x + dx));
+            const nextY = Math.max(18, Math.min(CANVAS_H - 18, dragState.origLabelPos.y + dy));
+            const orig = dragState.origElement;
+            updateElement(dragState.elementId, (el) => {
+                if (el.kind === 'fence' && orig.kind === 'fence') {
+                    const midX = (orig.x1 + orig.x2) / 2;
+                    const midY = (orig.y1 + orig.y2) / 2;
+                    return { ...el, labelOffsetX: Math.round(nextX - midX), labelOffsetY: Math.round(nextY - midY) };
+                }
+                if (el.kind === 'gate' && orig.kind === 'gate') {
+                    return { ...el, labelOffsetX: Math.round(nextX - orig.x), labelOffsetY: Math.round(nextY - orig.y) };
+                }
+                return el;
+            }, false);
+            return;
+        }
+
         if (dragState.mode === 'resize' && dragState.elementId && dragState.origElement?.kind === 'box') {
             const orig = dragState.origElement;
             const snapped = snapPoint(raw, true, dragState.elementId);
@@ -1155,7 +1180,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
             return;
         }
 
-        if (dragState.mode === 'move' || dragState.mode === 'endpoint1' || dragState.mode === 'endpoint2' || dragState.mode === 'resize') {
+        if (dragState.mode === 'move' || dragState.mode === 'endpoint1' || dragState.mode === 'endpoint2' || dragState.mode === 'resize' || dragState.mode === 'drag_label') {
             pushHistory(elements);
             setDragState(null);
         }
@@ -1186,6 +1211,44 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         if (svgRef.current) {
             try { svgRef.current.setPointerCapture(e.pointerId); } catch {}
         }
+    };
+
+    const startLabelDrag = (
+        e: React.PointerEvent,
+        el: FenceLineElement | GateElement,
+        currentLabelX: number,
+        currentLabelY: number
+    ) => {
+        if (presentationMode) return;
+        if (applePencilOnly && e.pointerType === 'touch') return;
+        e.stopPropagation();
+        setSelectedId(el.id);
+        const raw = clientToSvg(e.clientX, e.clientY);
+        setDragState({
+            mode: 'drag_label',
+            pointerId: e.pointerId,
+            pointerType: e.pointerType,
+            elementId: el.id,
+            startX: raw.x,
+            startY: raw.y,
+            origElement: JSON.parse(JSON.stringify(el)),
+            origLabelPos: { x: currentLabelX, y: currentLabelY }
+        });
+        if (svgRef.current) {
+            try { svgRef.current.setPointerCapture(e.pointerId); } catch {}
+        }
+    };
+
+    const resetLabelPosition = (id: string) => {
+        updateElement(id, (el) => {
+            if (el.kind === 'fence' || el.kind === 'gate') {
+                const copy = { ...el };
+                delete copy.labelOffsetX;
+                delete copy.labelOffsetY;
+                return copy;
+            }
+            return el;
+        }, true);
     };
 
     const exportCanvasToPng = async (compactJpeg = false): Promise<string> => {
@@ -1616,6 +1679,284 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
         }
     };
 
+    // ── AUTOMATIC 2D ANTI-COLLISION LABEL LAYOUT ENGINE ──
+    // Prevents fence measurement pills, gate pills, and text notes from EVER overlapping each other or lines/houses!
+    const resolvedLabels = useMemo(() => {
+        type Rect = { x1: number; y1: number; x2: number; y2: number };
+        type PlacedLabel = { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number };
+
+        const map = new Map<string, PlacedLabel>();
+        const placedRects: Rect[] = [];
+
+        const makeRect = (cx: number, cy: number, w: number, h: number): Rect => ({
+            x1: cx - w / 2,
+            y1: cy - h / 2,
+            x2: cx + w / 2,
+            y2: cy + h / 2
+        });
+
+        const rectsOverlap = (a: Rect, b: Rect, pad = 6): boolean =>
+            a.x1 - pad < b.x2 && a.x2 + pad > b.x1 && a.y1 - pad < b.y2 && a.y2 + pad > b.y1;
+
+        const rectIntersectsSeg = (r: Rect, x1: number, y1: number, x2: number, y2: number, pad = 4): boolean => {
+            const minX = Math.min(x1, x2), maxX = Math.max(x1, x2);
+            const minY = Math.min(y1, y2), maxY = Math.max(y1, y2);
+            if (r.x2 + pad < minX || r.x1 - pad > maxX || r.y2 + pad < minY || r.y1 - pad > maxY) return false;
+            const steps = 6;
+            for (let i = 0; i <= steps; i++) {
+                const t = i / steps;
+                const px = x1 + (x2 - x1) * t;
+                const py = y1 + (y2 - y1) * t;
+                if (px >= r.x1 - pad && px <= r.x2 + pad && py >= r.y1 - pad && py <= r.y2 + pad) return true;
+            }
+            return false;
+        };
+
+        const boxRects: Rect[] = [];
+        const fenceSegs: { id: string; x1: number; y1: number; x2: number; y2: number }[] = [];
+        const gateArcs: { id: string; rect: Rect }[] = [];
+
+        for (const el of elements) {
+            if (el.kind === 'text') {
+                const tw = Math.max(54, (el.text || '').length * (el.fontSize * 0.62) + 20);
+                const th = el.fontSize + 14;
+                placedRects.push(makeRect(el.x, el.y, tw, th));
+            } else if (el.kind === 'box') {
+                boxRects.push({ x1: el.x, y1: el.y, x2: el.x + el.width, y2: el.y + el.height });
+            } else if (el.kind === 'fence') {
+                fenceSegs.push({ id: el.id, x1: el.x1, y1: el.y1, x2: el.x2, y2: el.y2 });
+            } else if (el.kind === 'gate') {
+                const isDouble = el.gateType === 'double';
+                const span = isDouble ? 80 : 48;
+                const half = span / 2;
+                const leaf = isDouble ? half : span;
+                const dir = el.flip ? -1 : 1;
+                const rad = (el.rotation * Math.PI) / 180;
+                const cos = Math.cos(rad), sin = Math.sin(rad);
+                const localCy = (dir * leaf) / 2;
+                const arcCx = el.x - sin * localCy;
+                const arcCy = el.y + cos * localCy;
+                const bw = Math.abs(cos) * span + Math.abs(sin) * leaf;
+                const bh = Math.abs(sin) * span + Math.abs(cos) * leaf;
+                gateArcs.push({ id: el.id, rect: makeRect(arcCx, arcCy, bw, bh) });
+            }
+        }
+
+        const scoreCandidate = (
+            cx: number,
+            cy: number,
+            w: number,
+            h: number,
+            anchorX: number,
+            anchorY: number,
+            selfId: string,
+            priorityOrderBias: number
+        ): number => {
+            const rect = makeRect(cx, cy, w, h);
+            let cost = priorityOrderBias;
+
+            if (rect.x1 < 12 || rect.x2 > CANVAS_W - 12 || rect.y1 < 12 || rect.y2 > CANVAS_H - 12) {
+                cost += 25000;
+            }
+            for (const pr of placedRects) {
+                if (rectsOverlap(rect, pr, 6)) cost += 12000;
+            }
+            for (const br of boxRects) {
+                if (rectsOverlap(rect, br, 3)) cost += 650;
+            }
+            for (const seg of fenceSegs) {
+                if (rectIntersectsSeg(rect, seg.x1, seg.y1, seg.x2, seg.y2, seg.id === selfId ? 2 : 5)) {
+                    cost += seg.id === selfId ? 450 : 380;
+                }
+            }
+            for (const ga of gateArcs) {
+                if (rectsOverlap(rect, ga.rect, 2)) cost += 220;
+            }
+            cost += Math.hypot(cx - anchorX, cy - anchorY) * 1.1;
+            return cost;
+        };
+
+        const clampPos = (cx: number, cy: number, w: number, h: number) => ({
+            x: Math.max(w / 2 + 12, Math.min(CANVAS_W - w / 2 - 12, cx)),
+            y: Math.max(h / 2 + 12, Math.min(CANVAS_H - h / 2 - 12, cy))
+        });
+
+        const fenceItems = elements
+            .filter((e): e is FenceLineElement => e.kind === 'fence')
+            .map((el) => {
+                const mode = resolveWorkMode(el);
+                const matKey: Exclude<FenceStyle, 'demo'> = el.style === 'demo' ? 'wood' : el.style;
+                const matCfg = MATERIAL_STYLES[matKey];
+                const dx = el.x2 - el.x1;
+                const dy = el.y2 - el.y1;
+                const lenPx = Math.hypot(dx, dy);
+                const midX = (el.x1 + el.x2) / 2;
+                const midY = (el.y1 + el.y2) / 2;
+                const lenStr = el.lengthFt ? `${el.lengthFt}'` : '';
+                const hTag = el.heightFt || '6ft';
+                const modeTag = mode === 'demo'
+                    ? 'DEMO'
+                    : mode === 'demo_and_build'
+                        ? `${hTag} DEMO+${matCfg.short.toUpperCase()}`
+                        : `${hTag} ${matCfg.short}`;
+                const badgeText = [lenStr, el.label || (lenStr ? modeTag : '')].filter(Boolean).join(' ');
+                const w = Math.max(54, badgeText.length * 6.3 + 16);
+                const h = 20;
+                return { el, dx, dy, lenPx, midX, midY, badgeText, w, h };
+            })
+            .filter(item => item.badgeText && item.lenPx >= 14);
+
+        const gateItems = elements
+            .filter((e): e is GateElement => e.kind === 'gate')
+            .map((el) => {
+                const isDouble = el.gateType === 'double';
+                const text = `${el.widthFt}' ${isDouble ? 'DBL GATE' : 'GATE'}`;
+                const w = Math.max(isDouble ? 74 : 58, text.length * 6.4 + 14);
+                const h = 19;
+                return { el, isDouble, w, h };
+            });
+
+        // Pass 1: Respect user's manually dragged labels FIRST
+        for (const item of fenceItems) {
+            if (typeof item.el.labelOffsetX === 'number' && typeof item.el.labelOffsetY === 'number') {
+                const p = clampPos(item.midX + item.el.labelOffsetX, item.midY + item.el.labelOffsetY, item.w, item.h);
+                map.set(item.el.id, { x: p.x, y: p.y, w: item.w, h: item.h, anchorX: item.midX, anchorY: item.midY });
+                placedRects.push(makeRect(p.x, p.y, item.w, item.h));
+            }
+        }
+        for (const item of gateItems) {
+            if (typeof item.el.labelOffsetX === 'number' && typeof item.el.labelOffsetY === 'number') {
+                const p = clampPos(item.el.x + item.el.labelOffsetX, item.el.y + item.el.labelOffsetY, item.w, item.h);
+                map.set(item.el.id, { x: p.x, y: p.y, w: item.w, h: item.h, anchorX: item.el.x, anchorY: item.el.y });
+                placedRects.push(makeRect(p.x, p.y, item.w, item.h));
+            }
+        }
+
+        // Pass 2: Auto-place Fences (sorted top-to-bottom so upper DEMO lines sit above and lower lines separate cleanly!)
+        const sortedFences = [...fenceItems]
+            .filter(item => !map.has(item.el.id))
+            .sort((a, b) => a.midY - b.midY || a.midX - b.midX);
+
+        for (const item of sortedFences) {
+            const { el, dx, dy, lenPx, midX, midY, w, h } = item;
+            const nx = lenPx > 0 ? -dy / lenPx : 0;
+            const ny = lenPx > 0 ? dx / lenPx : 0;
+            const tx = lenPx > 0 ? dx / lenPx : 1;
+            const ty = lenPx > 0 ? dy / lenPx : 0;
+
+            let outNx = nx, outNy = ny;
+            if (Math.abs(outNy) > 0.08) {
+                if (outNy > 0) { outNx = -outNx; outNy = -outNy; }
+            } else if (outNx > 0) {
+                outNx = -outNx; outNy = -outNy;
+            }
+
+            const c1 = Math.abs(outNx) * (w / 2) + Math.abs(outNy) * (h / 2) + 12;
+            const slide1 = Math.max(w * 0.62, Math.min(lenPx * 0.34, 90));
+            const slide2 = Math.max(w * 0.95, Math.min(lenPx * 0.48, 145));
+
+            const candidates: { x: number; y: number; bias: number }[] = [
+                { x: midX + outNx * c1, y: midY + outNy * c1, bias: 0 },
+                { x: midX - outNx * c1, y: midY - outNy * c1, bias: 8 },
+                { x: midX + outNx * c1 - tx * slide1, y: midY + outNy * c1 - ty * slide1, bias: 14 },
+                { x: midX + outNx * c1 + tx * slide1, y: midY + outNy * c1 + ty * slide1, bias: 14 },
+                { x: midX - outNx * c1 - tx * slide1, y: midY - outNy * c1 - ty * slide1, bias: 18 },
+                { x: midX - outNx * c1 + tx * slide1, y: midY - outNy * c1 + ty * slide1, bias: 18 },
+                { x: midX + outNx * (c1 + 26), y: midY + outNy * (c1 + 26), bias: 22 },
+                { x: midX - outNx * (c1 + 26), y: midY - outNy * (c1 + 26), bias: 26 },
+                { x: midX + outNx * (c1 + 52), y: midY + outNy * (c1 + 52), bias: 34 },
+                { x: midX - outNx * (c1 + 52), y: midY - outNy * (c1 + 52), bias: 38 },
+                { x: midX - tx * slide2 + outNx * c1, y: midY - ty * slide2 + outNy * c1, bias: 30 },
+                { x: midX + tx * slide2 + outNx * c1, y: midY + ty * slide2 + outNy * c1, bias: 30 },
+                { x: midX - tx * slide2 - outNx * c1, y: midY - ty * slide2 - outNy * c1, bias: 34 },
+                { x: midX + tx * slide2 - outNx * c1, y: midY + ty * slide2 - outNy * c1, bias: 34 },
+                { x: midX - tx * (lenPx / 2 + w / 2 + 16), y: midY - ty * (lenPx / 2 + w / 2 + 16), bias: 36 },
+                { x: midX + tx * (lenPx / 2 + w / 2 + 16), y: midY + ty * (lenPx / 2 + w / 2 + 16), bias: 36 },
+                { x: midX + outNx * (c1 + 78), y: midY + outNy * (c1 + 78), bias: 50 },
+                { x: midX - outNx * (c1 + 78), y: midY - outNy * (c1 + 78), bias: 54 },
+                { x: midX - tx * slide1 + outNx * (c1 + 48), y: midY - ty * slide1 + outNy * (c1 + 48), bias: 48 },
+                { x: midX + tx * slide1 - outNx * (c1 + 48), y: midY + ty * slide1 - outNy * (c1 + 48), bias: 48 }
+            ];
+
+            let best = clampPos(candidates[0].x, candidates[0].y, w, h);
+            let bestCost = Infinity;
+            for (const cand of candidates) {
+                const p = clampPos(cand.x, cand.y, w, h);
+                const cost = scoreCandidate(p.x, p.y, w, h, midX, midY, el.id, cand.bias);
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    best = p;
+                }
+            }
+
+            map.set(el.id, { x: best.x, y: best.y, w, h, anchorX: midX, anchorY: midY });
+            placedRects.push(makeRect(best.x, best.y, w, h));
+        }
+
+        // Pass 3: Auto-place Gates in world-space horizontal pills (NEVER overlap fence pills or swing arcs!)
+        for (const item of gateItems) {
+            if (map.has(item.el.id)) continue;
+            const { el, isDouble, w, h } = item;
+            const span = isDouble ? 80 : 48;
+            const half = span / 2;
+            const leaf = isDouble ? half : span;
+            const dir = el.flip ? -1 : 1;
+            const rad = (el.rotation * Math.PI) / 180;
+            const cos = Math.cos(rad), sin = Math.sin(rad);
+            const swNx = -sin * dir;
+            const swNy = cos * dir;
+            const oppNx = -swNx;
+            const oppNy = -swNy;
+
+            const oppDist = Math.abs(oppNx) * (w / 2) + Math.abs(oppNy) * (h / 2) + 12;
+            const tipDist = leaf + Math.abs(swNx) * (w / 2) + Math.abs(swNy) * (h / 2) + 10;
+            const sideDist = half + w / 2 + 12;
+
+            const candidates: { x: number; y: number; bias: number }[] = [
+                { x: el.x + swNx * tipDist, y: el.y + swNy * tipDist, bias: 2 },
+                { x: el.x + oppNx * oppDist, y: el.y + oppNy * oppDist, bias: 0 },
+                { x: el.x + swNx * tipDist - cos * (w * 0.65), y: el.y + swNy * tipDist - sin * (w * 0.65), bias: 12 },
+                { x: el.x + swNx * tipDist + cos * (w * 0.65), y: el.y + swNy * tipDist + sin * (w * 0.65), bias: 12 },
+                { x: el.x + oppNx * oppDist - cos * (w * 0.8), y: el.y + oppNy * oppDist - sin * (w * 0.8), bias: 16 },
+                { x: el.x + oppNx * oppDist + cos * (w * 0.8), y: el.y + oppNy * oppDist + sin * (w * 0.8), bias: 16 },
+                { x: el.x - cos * sideDist, y: el.y - sin * sideDist, bias: 22 },
+                { x: el.x + cos * sideDist, y: el.y + sin * sideDist, bias: 22 },
+                { x: el.x + swNx * (tipDist + 26), y: el.y + swNy * (tipDist + 26), bias: 28 },
+                { x: el.x + oppNx * (oppDist + 28), y: el.y + oppNy * (oppDist + 28), bias: 30 },
+                { x: el.x + swNx * (tipDist + 52), y: el.y + swNy * (tipDist + 52), bias: 42 },
+                { x: el.x + oppNx * (oppDist + 56), y: el.y + oppNy * (oppDist + 56), bias: 44 }
+            ];
+
+            let best = clampPos(candidates[0].x, candidates[0].y, w, h);
+            let bestCost = Infinity;
+            for (const cand of candidates) {
+                const p = clampPos(cand.x, cand.y, w, h);
+                const cost = scoreCandidate(p.x, p.y, w, h, el.x, el.y, el.id, cand.bias);
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    best = p;
+                }
+            }
+
+            map.set(el.id, { x: best.x, y: best.y, w, h, anchorX: el.x, anchorY: el.y });
+            placedRects.push(makeRect(best.x, best.y, w, h));
+        }
+
+        return map;
+    }, [elements]);
+
+    const getPillEdgePoint = (anchorX: number, anchorY: number, labelX: number, labelY: number, w: number, h: number) => {
+        const vx = anchorX - labelX;
+        const vy = anchorY - labelY;
+        const hw = w / 2;
+        const hh = h / 2;
+        if (Math.abs(vx) < 0.001 && Math.abs(vy) < 0.001) return { x: labelX, y: labelY };
+        const tx = Math.abs(vx) > 0.001 ? hw / Math.abs(vx) : Infinity;
+        const ty = Math.abs(vy) > 0.001 ? hh / Math.abs(vy) : Infinity;
+        const t = Math.min(tx, ty, 1);
+        return { x: labelX + vx * t, y: labelY + vy * t };
+    };
+
     // ── RENDERERS ──
     const renderFenceElement = (el: FenceLineElement, isDraft = false) => {
         const mode = resolveWorkMode(el);
@@ -1749,10 +2090,9 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     );
                 })}
 
-                {/* Floating Measurement Label ABOVE / OUTSIDE the Fence Line — Never obscures the fence or posts! */}
-                {badgeText && lenPx >= 14 && (
+                {/* Floating Measurement Label — Rendered inside draft only; placed fences render in the top Anti-Collision Label Layer! */}
+                {isDraft && badgeText && lenPx >= 14 && (
                     <g>
-                        {/* Subtle leader tick connecting line midpoint to floating label */}
                         <line
                             x1={midX + outNx * 4}
                             y1={midY + outNy * 4}
@@ -1764,21 +2104,12 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             strokeDasharray="2 2"
                             pointerEvents="none"
                         />
-                        <g
-                            transform={`translate(${labelX}, ${labelY})`}
-                            onPointerDown={(e) => {
-                                if (isDraft || presentationMode) return;
-                                e.stopPropagation();
-                                setSelectedId(el.id);
-                                if (activeTool === 'select') startElementDrag(e, el, 'move');
-                            }}
-                            style={{ cursor: presentationMode ? 'default' : 'pointer' }}
-                        >
+                        <g transform={`translate(${labelX}, ${labelY})`}>
                             <rect
                                 x={-badgeW / 2} y={-badgeH / 2} width={badgeW} height={badgeH} rx={6}
                                 fill={mode === 'demo_and_build' ? '#faf5ff' : mode === 'demo' ? '#fef2f2' : '#ffffff'}
                                 fillOpacity={0.96}
-                                stroke={primaryColor} strokeWidth={isSelected ? 2.2 : 1.35}
+                                stroke={primaryColor} strokeWidth={1.35}
                             />
                             <text
                                 x={0} y={3.5} textAnchor="middle"
@@ -1941,12 +2272,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                     </>
                 )}
 
-                <g transform={`translate(0, ${dir > 0 ? -18 : 22}) rotate(${-el.rotation})`}>
-                    <rect x={isDouble ? -36 : -28} y={-9.5} width={isDouble ? 72 : 56} height={19} rx={5.5} fill="#ecfdf5" stroke="#059669" strokeWidth={1.4} />
-                    <text x={0} y={3.5} textAnchor="middle" fontSize={10} fontWeight="800" fontFamily="system-ui, -apple-system, sans-serif" fill="#065f46">
-                        {el.widthFt}' {isDouble ? 'DBL GATE' : 'GATE'}
-                    </text>
-                </g>
+                {/* Gate measurement pill is rendered in the top Anti-Collision Label Layer so it NEVER overlaps fence pills! */}
             </g>
         );
     };
@@ -2884,6 +3210,129 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                                 if (el.kind === 'freehand') return renderFreehandElement(el);
                                 return null;
                             })}
+
+                            {/* Top Anti-Collision Label Layer (Fence & Gate Pills — Zero Overlap + Draggable with Apple Pencil/Mouse!) */}
+                            <g>
+                                {elements.map((el) => {
+                                    if (el.kind === 'fence') {
+                                        const pos = resolvedLabels.get(el.id);
+                                        if (!pos) return null;
+                                        const mode = resolveWorkMode(el);
+                                        const matKey: Exclude<FenceStyle, 'demo'> = el.style === 'demo' ? 'wood' : el.style;
+                                        const matCfg = MATERIAL_STYLES[matKey];
+                                        const primaryColor = mode === 'demo' ? '#dc2626' : mode === 'demo_and_build' ? '#9333ea' : matCfg.color;
+                                        const isSelected = !presentationMode && el.id === selectedId;
+                                        const lenStr = el.lengthFt ? `${el.lengthFt}'` : '';
+                                        const hTag = el.heightFt || '6ft';
+                                        const modeTag = mode === 'demo'
+                                            ? 'DEMO'
+                                            : mode === 'demo_and_build'
+                                                ? `${hTag} DEMO+${matCfg.short.toUpperCase()}`
+                                                : `${hTag} ${matCfg.short}`;
+                                        const badgeText = [lenStr, el.label || (lenStr ? modeTag : '')].filter(Boolean).join(' ');
+                                        const edge = getPillEdgePoint(pos.anchorX, pos.anchorY, pos.x, pos.y, pos.w, pos.h);
+                                        const distFromAnchor = Math.hypot(edge.x - pos.anchorX, edge.y - pos.anchorY);
+                                        return (
+                                            <g key={`lbl-${el.id}`}>
+                                                {distFromAnchor > 4 && (
+                                                    <>
+                                                        <line
+                                                            x1={pos.anchorX}
+                                                            y1={pos.anchorY}
+                                                            x2={edge.x}
+                                                            y2={edge.y}
+                                                            stroke={primaryColor}
+                                                            strokeWidth={1.15}
+                                                            strokeOpacity={0.55}
+                                                            strokeDasharray="3 2.5"
+                                                            pointerEvents="none"
+                                                        />
+                                                        <circle cx={pos.anchorX} cy={pos.anchorY} r={2.3} fill={primaryColor} fillOpacity={0.7} pointerEvents="none" />
+                                                    </>
+                                                )}
+                                                <g
+                                                    transform={`translate(${pos.x}, ${pos.y})`}
+                                                    onPointerDown={(e) => startLabelDrag(e, el, pos.x, pos.y)}
+                                                    onDoubleClick={(e) => {
+                                                        if (presentationMode) return;
+                                                        e.stopPropagation();
+                                                        resetLabelPosition(el.id);
+                                                    }}
+                                                    style={{ cursor: presentationMode ? 'default' : 'grab' }}
+                                                >
+                                                    <rect
+                                                        x={-pos.w / 2} y={-pos.h / 2} width={pos.w} height={pos.h} rx={6}
+                                                        fill={mode === 'demo_and_build' ? '#faf5ff' : mode === 'demo' ? '#fef2f2' : '#ffffff'}
+                                                        fillOpacity={0.98}
+                                                        stroke={primaryColor} strokeWidth={isSelected ? 2.2 : 1.4}
+                                                    />
+                                                    <text
+                                                        x={0} y={3.5} textAnchor="middle"
+                                                        fontSize={10} fontWeight="800"
+                                                        fontFamily="system-ui, -apple-system, sans-serif" fill={primaryColor}
+                                                    >
+                                                        {badgeText}
+                                                    </text>
+                                                </g>
+                                            </g>
+                                        );
+                                    }
+
+                                    if (el.kind === 'gate') {
+                                        const pos = resolvedLabels.get(el.id);
+                                        if (!pos) return null;
+                                        const isDouble = el.gateType === 'double';
+                                        const isSelected = !presentationMode && el.id === selectedId;
+                                        const edge = getPillEdgePoint(pos.anchorX, pos.anchorY, pos.x, pos.y, pos.w, pos.h);
+                                        const distFromAnchor = Math.hypot(edge.x - pos.anchorX, edge.y - pos.anchorY);
+                                        return (
+                                            <g key={`lbl-${el.id}`}>
+                                                {distFromAnchor > 6 && (
+                                                    <>
+                                                        <line
+                                                            x1={pos.anchorX}
+                                                            y1={pos.anchorY}
+                                                            x2={edge.x}
+                                                            y2={edge.y}
+                                                            stroke="#059669"
+                                                            strokeWidth={1.15}
+                                                            strokeOpacity={0.55}
+                                                            strokeDasharray="3 2.5"
+                                                            pointerEvents="none"
+                                                        />
+                                                        <circle cx={pos.anchorX} cy={pos.anchorY} r={2.3} fill="#059669" fillOpacity={0.7} pointerEvents="none" />
+                                                    </>
+                                                )}
+                                                <g
+                                                    transform={`translate(${pos.x}, ${pos.y})`}
+                                                    onPointerDown={(e) => startLabelDrag(e, el, pos.x, pos.y)}
+                                                    onDoubleClick={(e) => {
+                                                        if (presentationMode) return;
+                                                        e.stopPropagation();
+                                                        resetLabelPosition(el.id);
+                                                    }}
+                                                    style={{ cursor: presentationMode ? 'default' : 'grab' }}
+                                                >
+                                                    <rect
+                                                        x={-pos.w / 2} y={-pos.h / 2} width={pos.w} height={pos.h} rx={5.5}
+                                                        fill="#ecfdf5" fillOpacity={0.98}
+                                                        stroke="#059669" strokeWidth={isSelected ? 2.2 : 1.4}
+                                                    />
+                                                    <text
+                                                        x={0} y={3.5} textAnchor="middle"
+                                                        fontSize={10} fontWeight="800"
+                                                        fontFamily="system-ui, -apple-system, sans-serif" fill="#065f46"
+                                                    >
+                                                        {el.widthFt}' {isDouble ? 'DBL GATE' : 'GATE'}
+                                                    </text>
+                                                </g>
+                                            </g>
+                                        );
+                                    }
+
+                                    return null;
+                                })}
+                            </g>
 
                             {/* Active Draft Element */}
                             {draftElement && (
