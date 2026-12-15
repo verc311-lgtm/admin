@@ -18,6 +18,29 @@ import {
 
 const DEFAULT_PROJECT_TYPES = ["Pier / Dock", "Floating Dock", "Bulkhead", "Boat Lift", "Rip-Rap / Erosion Control", "Fence", "Other / Custom Project"];
 
+const formatUSD = (val: number, forceDecimals = false): string => {
+    const n = Number(val) || 0;
+    return n.toLocaleString(
+        'en-US',
+        forceDecimals
+            ? { minimumFractionDigits: 2, maximumFractionDigits: 2 }
+            : { minimumFractionDigits: 0, maximumFractionDigits: 2 }
+    );
+};
+
+const formatEditableCurrency = (rawStr: string): { display: string; numeric: number } => {
+    const cleaned = rawStr.replace(/[^0-9.]/g, '');
+    if (!cleaned) return { display: '', numeric: 0 };
+    const parts = cleaned.split('.');
+    const intPart = parts[0] || '';
+    const hasDot = parts.length > 1;
+    const decPart = hasDot ? parts.slice(1).join('').slice(0, 2) : '';
+    const formattedInt = intPart ? parseInt(intPart, 10).toLocaleString('en-US') : '0';
+    const display = hasDot ? `${formattedInt}.${decPart}` : formattedInt;
+    const numeric = parseFloat(hasDot ? `${intPart || '0'}.${decPart}` : (intPart || '0')) || 0;
+    return { display, numeric };
+};
+
 interface AttachedPhoto {
     id: string;
     dataUrl: string;
@@ -165,7 +188,16 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     const [aiSpecialNotes, setAiSpecialNotes] = useState('');
     const [scopeOfWork, setScopeOfWork] = useState('');
     const [aiEstimatedTotal, setAiEstimatedTotal] = useState<number>(0);
+    const [finalPriceInput, setFinalPriceInput] = useState<string>('');
     const [errorMsg, setErrorMsg] = useState('');
+
+    // Keep formatted Final Price text box (with commas, e.g. 11,814) synced whenever aiEstimatedTotal changes programmatically
+    useEffect(() => {
+        const parsedCurrent = parseFloat(finalPriceInput.replace(/,/g, '')) || 0;
+        if (Math.abs(parsedCurrent - aiEstimatedTotal) > 0.001 || (aiEstimatedTotal > 0 && !finalPriceInput)) {
+            setFinalPriceInput(aiEstimatedTotal > 0 ? formatUSD(aiEstimatedTotal) : '');
+        }
+    }, [aiEstimatedTotal]);
 
     // Manual mode: user types scope directly without AI
     const [manualMode, setManualMode] = useState(false);
@@ -560,8 +592,8 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
             showToast(
                 'success',
                 overrides?.triggerConvertCallback
-                    ? `Converted to Contract ${res.record.proposalNumber} ($${effectiveTotal.toLocaleString()}) & saved!`
-                    : `Saved ${res.record.proposalNumber} ($${effectiveTotal.toLocaleString()}) to Cloud!`
+                    ? `Converted to Contract ${res.record.proposalNumber} ($${formatUSD(effectiveTotal)}) & saved!`
+                    : `Saved ${res.record.proposalNumber} ($${formatUSD(effectiveTotal)}) to Cloud!`
             );
         } else {
             showToast('info', `Saved locally (${res.record.proposalNumber}). Cloud sync warning: ${res.error || 'offline'}`);
@@ -1109,11 +1141,16 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
                 setCustomMaterialPrice(''); setCustomLaborPrice('');
             }
         }
-        if (activeSections.length === 0) { setErrorMsg("Please add at least one section."); return; }
+        if (activeSections.length === 0 && aiSpecialNotes.trim().length < 5 && !otherWorkDescription.trim()) {
+            setErrorMsg("Please add at least one section OR type your project instructions/context for the AI.");
+            return;
+        }
 
         setIsGenerating(true);
         const total = activeSections.reduce((s, x) => s + x.price, 0) + adjustments;
-        setAiEstimatedTotal(total);
+        if (total > 0 || aiEstimatedTotal === 0) {
+            setAiEstimatedTotal(total);
+        }
 
         try {
             let projectDesc = "";
@@ -1149,9 +1186,31 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
             let systemPrompt = '';
             let prompt = '';
             if (isFencingDoc) {
-                systemPrompt = 'You are a professional residential and commercial fencing estimator for Coastal VA Fencing (100% Fully Insured — never mention any license numbers). Output strictly valid JSON in polished English.';
+                const fencingStyleDirective = aiTone === 'engineering'
+                    ? 'WRITING STYLE — TECHNICAL SPECIFICATIONS: Use detailed fencing construction terminology (post depth 24–30" in concrete footings, pressure-treated #1 pine or commercial-grade vinyl/aluminum specs, stainless/galvanized structural fasteners, heavy-duty gate hardware & truss kits). Provide 4 detailed technical bullets per section.'
+                    : aiTone === 'concise'
+                        ? 'WRITING STYLE — CONCISE & DIRECT: Keep every sentence crisp, clear, and direct with zero fluff. Provide 3 high-impact bullets per section.'
+                        : 'WRITING STYLE — EXECUTIVE PRO (POLISHED CLIENT-READY): Write like a premier residential & commercial fencing contractor. Cohesive, authoritative, clear, and tailored strictly to the estimator instructions. Provide 3–4 polished bullets per section.';
+                const hasDemoInScope = /demo|demolici[oó]n|remov|retir|tear\s*down/i.test(`${projectDesc} ${aiSpecialNotes}`);
+                const fencingExclusionsList = hasDemoInScope
+                    ? [
+                        "Permits, Property Surveys, and HOA Approvals",
+                        "Underground Utilities and Obstructions",
+                        "Site Preparation and Landscaping (beyond specified fence line clearing)",
+                        "Unforeseen Site Conditions and Additional Work"
+                    ]
+                    : [
+                        "Permits, Property Surveys, and HOA Approvals",
+                        "Underground Utilities and Obstructions",
+                        "Site Preparation and Landscaping",
+                        "Existing Fence Removal and Disposal",
+                        "Unforeseen Site Conditions and Additional Work"
+                    ];
+                systemPrompt = 'You are a senior residential and commercial fencing estimator for Coastal VA Fencing (100% Fully Insured — NEVER mention any Virginia Class A license or license numbers). Follow all Special Estimator Instructions (translating any Spanish seamlessly into fluent professional English), avoid contradictions (never exclude demolition if demolition is included in the scope), and output strictly valid JSON in polished English.';
                 if (isContractDoc) {
                     prompt = `You are a professional residential and commercial fencing estimator and contract administrator preparing a comprehensive, highly formal and legally binding FENCING INSTALLATION CONTRACT & AGREEMENT for "Coastal VA Fencing", a premier 100% Fully Insured fencing installation contractor.
+
+${fencingStyleDirective}
 
 Document Type: Legally Binding Fencing Installation Contract & Agreement
 Company Name: Coastal VA Fencing (100% Fully Insured — DO NOT mention any Class A license or license numbers)
@@ -1159,33 +1218,29 @@ Project Title: ${projectTitle.trim() ? projectTitle.trim() : 'Fencing Installati
 Client Name: ${clientName || 'Valued Client'}
 Project Address: ${clientAddress || 'Client Site Location'}
 
-PROJECT OPTIONS & SPECIFICATIONS:
+PROJECT OPTIONS, MATERIALS & ESTIMATOR INSTRUCTIONS:
 ${projectDesc}
 
 CRITICAL INSTRUCTIONS (MUST BE 100% IN ENGLISH):
 1. TITLE:
    - If user specified a Title ("${projectTitle.trim()}"), use it.
-   - Otherwise generate an accurate, formal, descriptive title in English (e.g. "Residential Fencing Installation Contract & Agreement").
+   - Otherwise generate an accurate, formal, descriptive title in English matching the exact fence materials/work described (e.g. "Residential Privacy Fencing & Gate Installation Contract & Agreement").
 
 2. MANDATORY ITEMIZED SPECIFICATIONS BREAKDOWN:
-   - Generate an item in the "sections" array for EVERY SINGLE section/option listed above (${activeSections.length} total).
-   - For EACH item, provide at least 3 to 4 comprehensive, technical bullet points in English detailing:
+   - Carefully incorporate EVERY SINGLE section listed above (${activeSections.length} section(s)) AND every specific detail from the Estimator's Special Instructions (if instructions were written in Spanish, translate accurately into professional English fencing terminology; if no preset sections were selected, organize the Estimator's text cleanly into logical numbered fencing sections such as Demolition, New Fence Installation, Gates, etc.).
+   - For EACH item, provide 3 to 4 comprehensive, technical bullet points in English detailing:
      * Post hole excavation, augering to specified depth below frost line, plumb post alignment, and setting securely in high-strength concrete footings.
-     * Material specifications (e.g. Wood, Vinyl, Chain Link, Aluminum), heights (e.g. 4ft, 6ft), rails, pickets, framework, and exterior-grade corrosion-resistant fasteners.
-     * Gate construction, heavy-duty self-closing hinges, padlockable latches, drop rods, and sag-prevention truss kits (if gates are included).
-     * Level line adjustments, property contour following, and meticulous post-installation cleanup.
+     * Exact material specifications (Wood, Vinyl, Chain Link, Aluminum, or Custom Fence as specified), heights (e.g. 4ft, 6ft, 8ft), rails, pickets, framework, colors/finishes, and exterior-grade corrosion-resistant fasteners.
+     * Gate construction, heavy-duty hinges, latches, drop rods, and sag-prevention hardware (if gates are mentioned).
+     * Level line adjustments, property contour following, debris haul-away (if demo is included), and meticulous post-installation cleanup.
 
 3. CONTRACT AGREEMENT & SCOPE INTRODUCTION:
-   - Provide a 2 to 3 sentence formal introductory statement in English from "Coastal VA Fencing" (100% Fully Insured) confirming the binding contract agreement to perform all specified fencing installation in a professional manner according to industry standards, code compliance, and dedicated customer satisfaction.
+   - Provide a 2 to 3 sentence formal introductory statement in English from "Coastal VA Fencing" (100% Fully Insured) confirming the binding contract agreement to perform all specified fencing work in a professional manner according to industry standards and dedicated customer satisfaction.
    - DO NOT mention any Class A license or license numbers.
 
-4. MANDATORY STANDARD EXCLUSIONS (EXACT 5 ITEMS):
-   - You MUST include these EXACT 5 standard fencing exclusions in English:
-     1. Permits, Property Surveys, and HOA Approvals
-     2. Underground Utilities and Obstructions
-     3. Site Preparation and Landscaping
-     4. Existing Fence Removal and Disposal
-     5. Unforeseen Site Conditions and Additional Work
+4. MANDATORY EXCLUSIONS (${fencingExclusionsList.length} ITEMS — ZERO CONTRADICTIONS):
+   - Include these exact exclusions in English:
+${fencingExclusionsList.map((ex, i) => `     ${i + 1}. ${ex}`).join('\n')}
 
 5. FORMATTING RULES (STRICT):
    - ALL OUTPUT MUST BE 100% IN ENGLISH.
@@ -1198,7 +1253,7 @@ Return ONLY a valid JSON object matching this schema:
   "introduction": "Professional 2-3 sentence introductory overview from Coastal VA Fencing in English.",
   "sections": [
     {
-      "name": "SECTION TITLE (e.g. WOOD FENCE 6FT)",
+      "name": "SECTION TITLE (e.g. WOOD PRIVACY FENCE 6FT)",
       "bullets": [
         "Comprehensive bullet detailing post holes, concrete footings, and structural posts in English...",
         "Comprehensive bullet detailing rails, pickets, fasteners, and materials in English...",
@@ -1206,16 +1261,12 @@ Return ONLY a valid JSON object matching this schema:
       ]
     }
   ],
-  "exclusions": [
-    "Permits, Property Surveys, and HOA Approvals",
-    "Underground Utilities and Obstructions",
-    "Site Preparation and Landscaping",
-    "Existing Fence Removal and Disposal",
-    "Unforeseen Site Conditions and Additional Work"
-  ]
+  "exclusions": ${JSON.stringify(fencingExclusionsList)}
 }`;
                 } else {
                     prompt = `You are a professional residential and commercial fencing estimator and project manager preparing a comprehensive, highly formal FENCING PROPOSAL for "Coastal VA Fencing", a premier 100% Fully Insured fencing installation contractor.
+
+${fencingStyleDirective}
 
 Document Type: Formal Fencing Proposal
 Company Name: Coastal VA Fencing (100% Fully Insured — DO NOT mention any Class A license or license numbers)
@@ -1223,33 +1274,29 @@ Project Title: ${projectTitle.trim() ? projectTitle.trim() : 'Fencing Installati
 Client Name: ${clientName || 'Valued Client'}
 Project Address: ${clientAddress || 'Client Site Location'}
 
-PROJECT OPTIONS & SPECIFICATIONS:
+PROJECT OPTIONS, MATERIALS & ESTIMATOR INSTRUCTIONS:
 ${projectDesc}
 
 CRITICAL INSTRUCTIONS (MUST BE 100% IN ENGLISH):
 1. TITLE:
    - If user specified a Title ("${projectTitle.trim()}"), use it.
-   - Otherwise generate an accurate, formal, descriptive title in English (e.g. "Residential Privacy & Security Fencing Installation").
+   - Otherwise generate an accurate, formal, descriptive title in English matching the exact fence work described (e.g. "Residential Privacy & Security Fencing Installation").
 
 2. MANDATORY ITEMIZED SPECIFICATIONS BREAKDOWN:
-   - Generate an item in the "sections" array for EVERY SINGLE section/option listed above (${activeSections.length} total).
-   - For EACH item, provide at least 3 to 4 comprehensive, technical bullet points in English detailing:
+   - Carefully incorporate EVERY SINGLE section listed above (${activeSections.length} section(s)) AND every specific detail from the Estimator's Special Instructions (if instructions were written in Spanish, translate accurately into professional English fencing terminology; if no preset sections were selected, organize the Estimator's text cleanly into logical numbered fencing sections such as Demolition, New Fence Installation, Gates, etc.).
+   - For EACH item, provide 3 to 4 comprehensive, technical bullet points in English detailing:
      * Post hole excavation, augering to specified depth below frost line, plumb post alignment, and setting securely in high-strength concrete footings.
-     * Material specifications (e.g. Wood, Vinyl, Chain Link, Aluminum), heights (e.g. 4ft, 6ft), rails, pickets, framework, and exterior-grade corrosion-resistant fasteners.
-     * Gate construction, heavy-duty self-closing hinges, padlockable latches, drop rods, and sag-prevention truss kits (if gates are included).
-     * Level line adjustments, property contour following, and meticulous post-installation cleanup.
+     * Exact material specifications (Wood, Vinyl, Chain Link, Aluminum, or Custom Fence as specified), heights (e.g. 4ft, 6ft, 8ft), rails, pickets, framework, colors/finishes, and exterior-grade corrosion-resistant fasteners.
+     * Gate construction, heavy-duty hinges, latches, drop rods, and sag-prevention hardware (if gates are mentioned).
+     * Level line adjustments, property contour following, debris haul-away (if demo is included), and meticulous post-installation cleanup.
 
 3. SCOPE OF WORK INTRODUCTION:
    - Provide a 2 to 3 sentence formal introductory statement in English from "Coastal VA Fencing" (100% Fully Insured) summarizing the project scope, quality workmanship, and dedicated customer satisfaction.
    - DO NOT mention any Class A license or license numbers.
 
-4. MANDATORY STANDARD EXCLUSIONS (EXACT 5 ITEMS):
-   - You MUST include these EXACT 5 standard fencing exclusions in English:
-     1. Permits, Property Surveys, and HOA Approvals
-     2. Underground Utilities and Obstructions
-     3. Site Preparation and Landscaping
-     4. Existing Fence Removal and Disposal
-     5. Unforeseen Site Conditions and Additional Work
+4. MANDATORY EXCLUSIONS (${fencingExclusionsList.length} ITEMS — ZERO CONTRADICTIONS):
+   - Include these exact exclusions in English:
+${fencingExclusionsList.map((ex, i) => `     ${i + 1}. ${ex}`).join('\n')}
 
 5. FORMATTING RULES (STRICT):
    - ALL OUTPUT MUST BE 100% IN ENGLISH.
@@ -1262,7 +1309,7 @@ Return ONLY a valid JSON object matching this schema:
   "introduction": "Professional 2-3 sentence introductory overview from Coastal VA Fencing in English.",
   "sections": [
     {
-      "name": "OPTION TITLE (e.g. WOOD FENCE 6FT)",
+      "name": "OPTION TITLE (e.g. WOOD PRIVACY FENCE 6FT)",
       "bullets": [
         "Comprehensive bullet detailing post holes, concrete footings, and structural posts in English...",
         "Comprehensive bullet detailing rails, pickets, fasteners, and materials in English...",
@@ -1270,13 +1317,7 @@ Return ONLY a valid JSON object matching this schema:
       ]
     }
   ],
-  "exclusions": [
-    "Permits, Property Surveys, and HOA Approvals",
-    "Underground Utilities and Obstructions",
-    "Site Preparation and Landscaping",
-    "Existing Fence Removal and Disposal",
-    "Unforeseen Site Conditions and Additional Work"
-  ]
+  "exclusions": ${JSON.stringify(fencingExclusionsList)}
 }`;
                 }
             } else {
@@ -2203,7 +2244,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                     doc.setFontSize(9);
                     doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
                     doc.text(`Section ${idx + 1}: ${s.type}`, margin, y);
-                    doc.text(`$${(Number(s.price) || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, width - margin, y, { align: 'right' });
+                    doc.text(`$${formatUSD(Number(s.price) || 0, true)}`, width - margin, y, { align: 'right' });
 
                     const unitLabel = s.type.toLowerCase().includes('dock') 
                         ? 'SQF' 
@@ -2251,7 +2292,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                     doc.setFontSize(9);
                     doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
                     doc.text("Additional Work / Adjustments", margin, y);
-                    doc.text(`$${adjustments.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`, width - margin, y, { align: 'right' });
+                    doc.text(`$${formatUSD(adjustments, true)}`, width - margin, y, { align: 'right' });
                     y += 6;
                 }
 
@@ -2285,7 +2326,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
             doc.text(pLines1, margin, y);
             y += (pLines1.length * 4.2) + 2;
 
-            const pLines2 = doc.splitTextToSize(`A 10% retainage ($${retainageAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) will be withheld from all progressive payments and will be paid upon completion of a final inspection and when the Client is 100% satisfied with the work.`, width - margin * 2);
+            const pLines2 = doc.splitTextToSize(`A 10% retainage ($${formatUSD(retainageAmount, true)}) will be withheld from all progressive payments and will be paid upon completion of a final inspection and when the Client is 100% satisfied with the work.`, width - margin * 2);
             doc.text(pLines2, margin, y);
             y += (pLines2.length * 4.2) + 6;
 
@@ -2301,7 +2342,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
             const legalLines = doc.splitTextToSize(legalText, tblW - 8);
             const row3H = (legalLines.length * 3.8) + 6;
 
-            const retainageClauseText = `Retainage Terms: A ten percent (10%) retainage of the total contract price ($${retainageAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) shall be withheld and will become due and payable upon final inspection and when the Client is 100% satisfied.`;
+            const retainageClauseText = `Retainage Terms: A ten percent (10%) retainage of the total contract price ($${formatUSD(retainageAmount, true)}) shall be withheld and will become due and payable upon final inspection and when the Client is 100% satisfied.`;
             const retainageLines = doc.splitTextToSize(retainageClauseText, tblW - 8);
             const row4H = (retainageLines.length * 3.8) + 6;
 
@@ -2321,7 +2362,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
             doc.setFont("helvetica", "bold");
             doc.setFontSize(8.5);
             doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
-            doc.text(`The Client agrees to pay the total sum of $${contractTotal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} for the completion of the work described in this agreement.`, tblX + 4, rowY + 6);
+            doc.text(`The Client agrees to pay the total sum of $${formatUSD(contractTotal, true)} for the completion of the work described in this agreement.`, tblX + 4, rowY + 6);
             rowY += row1H;
             doc.line(tblX, rowY, tblX + tblW, rowY);
 
@@ -2424,7 +2465,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                     doc.setFont("helvetica", "bold");
                     doc.setFontSize(9.5);
                     doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
-                    doc.text(`$${(Number(s.price) || 0).toLocaleString()}`, amountRight, y, { align: 'right' });
+                    doc.text(`$${formatUSD(Number(s.price) || 0)}`, amountRight, y, { align: 'right' });
 
                     // Checkbox box next to amount
                     doc.setDrawColor(BLACK[0], BLACK[1], BLACK[2]);
@@ -2483,7 +2524,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                     doc.setFont("helvetica", "bold");
                     doc.setFontSize(9.5);
                     doc.setTextColor(BLACK[0], BLACK[1], BLACK[2]);
-                    doc.text(`$${adjustments.toLocaleString()}`, amountRight, y, { align: 'right' });
+                    doc.text(`$${formatUSD(adjustments)}`, amountRight, y, { align: 'right' });
 
                     doc.setDrawColor(BLACK[0], BLACK[1], BLACK[2]);
                     doc.setLineWidth(0.6);
@@ -2556,7 +2597,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                 doc.setFont("helvetica", "bold");
                 doc.setFontSize(32);
                 doc.setTextColor(255, 255, 255);
-                doc.text(`$${aiEstimatedTotal.toLocaleString()}`, width / 2, y + 35, { align: 'center' });
+                doc.text(`$${formatUSD(aiEstimatedTotal > 0 ? aiEstimatedTotal : grandTotal)}`, width / 2, y + 35, { align: 'center' });
 
                 // Small note under amount
                 doc.setFont("helvetica", "normal");
@@ -3027,7 +3068,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                 <span className={`w-2 h-2 rounded-full ${p.docType === 'contract' ? 'bg-emerald-400' : 'bg-cyan-400'}`} />
                                 <span>{p.proposalNumber}</span>
                                 <span className={isActive ? 'text-emerald-300' : 'text-emerald-700'}>
-                                    ${(p.totalPrice || 0).toLocaleString()}
+                                    ${formatUSD(p.totalPrice || 0)}
                                 </span>
                                 <span className={`text-[9px] uppercase px-1.5 py-0.5 rounded ${
                                     p.docType === 'contract'
@@ -3163,7 +3204,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                         </div>
                                     </div>
                                     <div className="flex items-center gap-4">
-                                        <span className="font-mono font-bold text-slate-700">${(Number(s?.price) || 0).toLocaleString()}</span>
+                                        <span className="font-mono font-bold text-slate-700">${formatUSD(Number(s?.price) || 0)}</span>
                                         <button onClick={() => removeSection(s.id)} className="text-slate-300 hover:text-red-500 transition-colors"><Trash2 className="w-4 h-4" /></button>
                                     </div>
                                 </div>
@@ -3214,7 +3255,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                             <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">
                                 {currentType === "Other / Custom Project" ? "Concept / Description" : "Description / Note (Optional)"}
                             </label>
-                            <input value={currentDescription} onChange={e => setCurrentDescription(e.target.value)} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold text-slate-700 outline-none focus:border-cyan-400" placeholder={currentType === "Other / Custom Project" ? "e.g. Gazebo Construction" : "e.g. Main Dock on Left Side"} />
+                            <input value={currentDescription} onChange={e => setCurrentDescription(e.target.value)} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-3 font-bold text-slate-700 outline-none focus:border-cyan-400" placeholder={selectedDivision === 'fencing' || currentType === 'Fence' ? "e.g. Back & Left Yard Privacy Fence + 12ft Double Gate" : (currentType === "Other / Custom Project" ? "e.g. Gazebo Construction" : "e.g. Main Dock on Left Side")} />
                         </div>
 
                         {currentType === "Other / Custom Project" ? (
@@ -3268,7 +3309,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
 
                         <div className="flex justify-between items-center mb-4 px-1">
                             <span className="text-xs font-bold text-slate-400 uppercase">Section Total:</span>
-                            <span className="text-xl font-black text-slate-700">${(Number(currentLivePrice) || 0).toLocaleString()}</span>
+                            <span className="text-xl font-black text-slate-700">${formatUSD(Number(currentLivePrice) || 0)}</span>
                         </div>
                         <button onClick={addSection} className="w-full py-4 bg-slate-800 hover:bg-slate-700 active:scale-[0.98] text-white font-bold rounded-xl uppercase tracking-widest text-xs flex items-center justify-center gap-2 shadow-lg transition-all">
                             <Plus className="w-4 h-4 text-cyan-400" /> Add to Proposal
@@ -3294,7 +3335,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                     <div className="bg-[#0a192f] p-8 rounded-[2rem] text-white shadow-xl relative overflow-hidden">
                         <div className="absolute top-0 right-0 w-64 h-64 bg-cyan-500/10 rounded-full blur-3xl -mr-16 -mt-16 pointer-events-none"></div>
                         <p className="text-cyan-400 font-bold uppercase tracking-widest text-xs mb-1">Total Estimated Investment</p>
-                        <h2 className="text-5xl font-black tracking-tighter mb-2">${grandTotal.toLocaleString()}</h2>
+                        <h2 className="text-5xl font-black tracking-tighter mb-2">${formatUSD(grandTotal)}</h2>
                         <p className="text-slate-500 text-xs italic">Includes all sections & adjustments</p>
                     </div>
 
@@ -3400,7 +3441,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                         </span>
                                     </div>
                                     <p className="text-[11px] text-cyan-800 leading-snug">
-                                        Generates a formal Construction Contract & Agreement under <strong>Coastal VA Marine Construction LLC</strong> (VA Class A Lic #2705188660) with progressive invoicing (Thursday / Friday) and 10% retainage (${(((aiEstimatedTotal || grandTotal) || 0) * 0.10).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) withheld until final inspection and 100% satisfaction.
+                                        Generates a formal Construction Contract & Agreement under <strong>Coastal VA Marine Construction LLC</strong> (VA Class A Lic #2705188660) with progressive invoicing (Thursday / Friday) and 10% retainage (${formatUSD(((aiEstimatedTotal || grandTotal) || 0) * 0.10, true)}) withheld until final inspection and 100% satisfaction.
                                     </p>
                                 </div>
                             </div>
@@ -3420,7 +3461,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                         </span>
                                     </div>
                                     <p className="text-[11px] text-emerald-800 leading-snug">
-                                        Generates a formal Fencing Installation Contract & Agreement under <strong>COASTAL VA FENCING</strong> (100% Fully Insured — no license number) with progressive invoicing, 10% retainage (${(((aiEstimatedTotal || grandTotal) || 0) * 0.10).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}), and the 5 standard fencing exclusions.
+                                        Generates a formal Fencing Installation Contract & Agreement under <strong>COASTAL VA FENCING</strong> (100% Fully Insured — no license number) with progressive invoicing, 10% retainage (${formatUSD(((aiEstimatedTotal || grandTotal) || 0) * 0.10, true)}), and the 5 standard fencing exclusions.
                                     </p>
                                 </div>
                             </div>
@@ -3496,12 +3537,12 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                             </button>
                         </div>
 
-                        {/* Sophisticated AI Controls (Style Preset + Special Notes in English or Spanish) */}
-                        {!manualMode && selectedDivision === 'marine' && (
+                        {/* Sophisticated AI Controls (Style Preset + Special Notes in English or Spanish — Marine & Fencing!) */}
+                        {!manualMode && (
                             <div className="mb-4 bg-slate-50/90 border border-slate-200/80 rounded-2xl p-3 space-y-2.5">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                     <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1">
-                                        <Sparkles className="w-3 h-3 text-cyan-600" /> Proposal Style
+                                        <Sparkles className={`w-3 h-3 ${selectedDivision === 'fencing' ? 'text-emerald-600' : 'text-cyan-600'}`} /> Proposal Style
                                     </span>
                                     <div className="flex bg-white p-0.5 rounded-xl border border-slate-200 gap-0.5">
                                         {([
@@ -3515,7 +3556,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                                 onClick={() => setAiTone(opt.id)}
                                                 className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition-all ${
                                                     aiTone === opt.id
-                                                        ? 'bg-[#0a192f] text-cyan-400 shadow-sm'
+                                                        ? (selectedDivision === 'fencing' ? 'bg-emerald-700 text-white shadow-sm' : 'bg-[#0a192f] text-cyan-400 shadow-sm')
                                                         : 'text-slate-500 hover:text-slate-800'
                                                 }`}
                                             >
@@ -3525,15 +3566,21 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                     </div>
                                 </div>
                                 <div>
-                                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">
-                                        Special AI Instructions / Context (English o Español — Optional)
+                                    <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                                        {selectedDivision === 'fencing'
+                                            ? 'Instrucciones / Texto para la IA (Español o Inglés)'
+                                            : 'Special AI Instructions / Context (English o Español — Optional)'}
                                     </label>
                                     <textarea
-                                        rows={2}
+                                        rows={3}
                                         value={aiSpecialNotes}
                                         onChange={e => setAiSpecialNotes(e.target.value)}
-                                        placeholder="Ej: Incluir demolición del muelle viejo, cliente quiere WearDeck gris y barandas blancas, acceso por barcaza..."
-                                        className="w-full bg-white border border-slate-200 focus:border-cyan-400 rounded-xl px-3 py-2 text-xs text-slate-700 font-medium outline-none resize-none placeholder:text-slate-400"
+                                        placeholder={selectedDivision === 'fencing'
+                                            ? 'Ej: Demoler y retirar 206 pies de cerca vieja, instalar cerca nueva de madera 6ft con postes 4x4 en concreto, 1 puerta doble de 12ft y retiro de escombros...'
+                                            : 'Ej: Incluir demolición del muelle viejo, cliente quiere WearDeck gris y barandas blancas, acceso por barcaza...'}
+                                        className={`w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs text-slate-700 font-medium outline-none resize-y placeholder:text-slate-400 ${
+                                            selectedDivision === 'fencing' ? 'focus:border-emerald-500' : 'focus:border-cyan-400'
+                                        }`}
                                     />
                                 </div>
                             </div>
@@ -3641,12 +3688,24 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                 )}
                                 <div>
                                     <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Final Price (Editable)</label>
-                                    <input
-                                        type="number"
-                                        value={aiEstimatedTotal}
-                                        onChange={e => setAiEstimatedTotal(parseFloat(e.target.value) || 0)}
-                                        className="w-full bg-slate-100 border-2 border-slate-200 text-slate-800 rounded-xl px-4 py-3 font-black text-xl focus:border-cyan-400 outline-none"
-                                    />
+                                    <div className="relative flex items-center bg-slate-100 border-2 border-slate-200 focus-within:border-cyan-400 focus-within:bg-white rounded-xl px-4 py-3 transition-all">
+                                        <span className="font-black text-xl text-slate-400 mr-1.5 select-none">$</span>
+                                        <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={finalPriceInput}
+                                            placeholder="0"
+                                            onChange={e => {
+                                                const { display, numeric } = formatEditableCurrency(e.target.value);
+                                                setFinalPriceInput(display);
+                                                setAiEstimatedTotal(numeric);
+                                            }}
+                                            onBlur={() => {
+                                                setFinalPriceInput(aiEstimatedTotal > 0 ? formatUSD(aiEstimatedTotal) : '');
+                                            }}
+                                            className="w-full bg-transparent text-slate-800 font-black text-xl outline-none tabular-nums"
+                                        />
+                                    </div>
                                 </div>
                                 <div className="flex items-center gap-2">
                                     <input type="checkbox" id="showSummary" checked={showProjectSummary} onChange={e => setShowProjectSummary(e.target.checked)} className="w-4 h-4 cursor-pointer" />
@@ -3783,12 +3842,25 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                 />
                                 <div>
                                     <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Final Price</label>
-                                    <input
-                                        type="number"
-                                        value={aiEstimatedTotal || grandTotal}
-                                        onChange={e => setAiEstimatedTotal(parseFloat(e.target.value) || 0)}
-                                        className="w-full bg-slate-100 border-2 border-slate-200 text-slate-800 rounded-xl px-4 py-3 font-black text-xl focus:border-cyan-400 outline-none"
-                                    />
+                                    <div className="relative flex items-center bg-slate-100 border-2 border-slate-200 focus-within:border-cyan-400 focus-within:bg-white rounded-xl px-4 py-3 transition-all">
+                                        <span className="font-black text-xl text-slate-400 mr-1.5 select-none">$</span>
+                                        <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={finalPriceInput || (grandTotal > 0 ? formatUSD(grandTotal) : '')}
+                                            placeholder="0"
+                                            onChange={e => {
+                                                const { display, numeric } = formatEditableCurrency(e.target.value);
+                                                setFinalPriceInput(display);
+                                                setAiEstimatedTotal(numeric);
+                                            }}
+                                            onBlur={() => {
+                                                const effective = aiEstimatedTotal || grandTotal;
+                                                setFinalPriceInput(effective > 0 ? formatUSD(effective) : '');
+                                            }}
+                                            className="w-full bg-transparent text-slate-800 font-black text-xl outline-none tabular-nums"
+                                        />
+                                    </div>
                                 </div>
                                 <div className="flex items-center gap-2">
                                     <input type="checkbox" id="showSummary2" checked={showProjectSummary} onChange={e => setShowProjectSummary(e.target.checked)} className="w-4 h-4 cursor-pointer" />
@@ -3896,7 +3968,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                         {!manualMode && (
                             <button
                                 onClick={handleGenerateQuote}
-                                disabled={isGenerating || (sections.length === 0 && (!currentDimensions || parseFloat(currentDimensions) === 0))}
+                                disabled={isGenerating || (sections.length === 0 && (!currentDimensions || parseFloat(currentDimensions) === 0) && aiSpecialNotes.trim().length < 5 && !otherWorkDescription.trim())}
                                 className={`w-full mt-5 py-4 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl font-black uppercase tracking-widest flex items-center justify-center gap-3 shadow-lg transition-all active:scale-[0.98] ${
                                     selectedDivision === 'fencing'
                                         ? 'bg-emerald-600 hover:bg-emerald-500 shadow-emerald-600/20'
