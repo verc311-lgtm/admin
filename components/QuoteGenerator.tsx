@@ -18,6 +18,52 @@ import {
 
 const DEFAULT_PROJECT_TYPES = ["Pier / Dock", "Floating Dock", "Bulkhead", "Boat Lift", "Rip-Rap / Erosion Control", "Fence", "Other / Custom Project"];
 
+interface ExclusionItem {
+    id: string;
+    text: string;
+    enabled: boolean;
+}
+
+const getDefaultExclusionsForDivision = (div: 'marine' | 'fencing'): ExclusionItem[] =>
+    div === 'fencing'
+        ? [
+            { id: 'ex_f_1', text: 'Permits, Property Surveys, and HOA Approvals', enabled: true },
+            { id: 'ex_f_2', text: 'Underground Utilities and Obstructions', enabled: true },
+            { id: 'ex_f_3', text: 'Site Preparation and Landscaping', enabled: true },
+            { id: 'ex_f_4', text: 'Existing Fence Removal and Disposal', enabled: true },
+            { id: 'ex_f_5', text: 'Unforeseen Site Conditions and Additional Work', enabled: true }
+        ]
+        : [
+            { id: 'ex_m_1', text: 'Permits, regulatory filings, and engineering drawings (unless specifically noted)', enabled: true },
+            { id: 'ex_m_2', text: 'Geotechnical soil testing or environmental surveys', enabled: true },
+            { id: 'ex_m_3', text: 'Hidden subsurface or underwater obstructions', enabled: true },
+            { id: 'ex_m_4', text: 'Electrical service connection / high-voltage utility tie-ins beyond specified scope', enabled: true }
+        ];
+
+const parseExclusionsFromScope = (scope: string): ExclusionItem[] | null => {
+    const match = scope.match(/(?:^|\n)\s*\*{0,2}(?:STANDARD|PROJECT)\s+EXCLUSIONS:\*{0,2}\s*\n([\s\S]*)$/i);
+    if (!match) return null;
+    const lines = match[1]
+        .split('\n')
+        .map(l => l.replace(/^[-•*\d.)\s]+/, '').replace(/\*\*/g, '').trim())
+        .filter(l => l.length > 0 && !/^PAYMENT TERMS:/i.test(l));
+    if (lines.length === 0) return null;
+    return lines.map((text, idx) => ({
+        id: `ex_parsed_${idx}_${Date.now()}`,
+        text,
+        enabled: true
+    }));
+};
+
+const applyExclusionsToScopeText = (scope: string, items: ExclusionItem[]): string => {
+    const active = items.filter(e => e.enabled && e.text.trim().length > 0);
+    const exclRegex = /\n*\s*\*{0,2}(?:STANDARD|PROJECT)\s+EXCLUSIONS:\*{0,2}\s*\n[\s\S]*$/i;
+    const baseScope = scope.replace(exclRegex, '').trimEnd();
+    if (active.length === 0) return baseScope;
+    const block = `STANDARD EXCLUSIONS:\n${active.map(e => `- ${e.text.trim()}`).join('\n')}`;
+    return baseScope ? `${baseScope}\n\n${block}` : block;
+};
+
 const formatUSD = (val: number, forceDecimals = false): string => {
     const n = Number(val) || 0;
     return n.toLocaleString(
@@ -197,6 +243,11 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     const [isPolishing, setIsPolishing] = useState(false);
     const [aiTone, setAiTone] = useState<'executive' | 'engineering' | 'concise'>('executive');
     const [aiSpecialNotes, setAiSpecialNotes] = useState('');
+    const [exclusionItems, setExclusionItems] = useState<ExclusionItem[]>(() =>
+        getDefaultExclusionsForDivision(linkedProject?.division || (activeDivision === 'fencing' ? 'fencing' : 'marine'))
+    );
+    const [showExclusionsEditor, setShowExclusionsEditor] = useState(false);
+    const [newExclusionText, setNewExclusionText] = useState('');
     const [scopeOfWork, setScopeOfWork] = useState('');
     const [aiEstimatedTotal, setAiEstimatedTotal] = useState<number>(0);
     const [finalPriceInput, setFinalPriceInput] = useState<string>('');
@@ -268,18 +319,34 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
                     .replace(/\(?VA Class A Lic #2705188660 • 100% Fully Insured\)?/gi, '(100% Fully Insured)')
                     .replace(/Class A Lic #2705188660/gi, '100% Fully Insured')
                     .replace(/Lic #2705188660/gi, '');
-                const fencingExclusions = "STANDARD EXCLUSIONS:\n- Permits, Property Surveys, and HOA Approvals\n- Underground Utilities and Obstructions\n- Site Preparation and Landscaping\n- Existing Fence Removal and Disposal\n- Unforeseen Site Conditions and Additional Work";
-                if (updated.includes("STANDARD EXCLUSIONS:")) {
-                    const parts = updated.split(/STANDARD EXCLUSIONS:/i);
-                    if (!parts[1].includes("Permits, Property Surveys, and HOA Approvals")) {
-                        updated = parts[0].trimEnd() + "\n\n" + fencingExclusions;
-                    }
-                }
                 setScopeOfWork(updated);
             }
-        } else if (currentType === 'Fence') {
-            setCurrentType(DEFAULT_PROJECT_TYPES[0]);
+            if (!scopeOfWork || !scopeOfWork.trim()) {
+                setExclusionItems(getDefaultExclusionsForDivision('fencing'));
+            }
+        } else {
+            if (currentType === 'Fence') {
+                setCurrentType(DEFAULT_PROJECT_TYPES[0]);
+            }
+            if (!scopeOfWork || !scopeOfWork.trim()) {
+                setExclusionItems(getDefaultExclusionsForDivision('marine'));
+            }
         }
+    };
+
+    const updateExclusionsAndSyncScope = (nextItems: ExclusionItem[]) => {
+        setExclusionItems(nextItems);
+        if (scopeOfWork && scopeOfWork.trim().length > 0) {
+            setScopeOfWork(prev => applyExclusionsToScopeText(prev, nextItems));
+        }
+    };
+
+    const handleAddCustomExclusion = () => {
+        const text = newExclusionText.trim();
+        if (!text) return;
+        const next = [...exclusionItems, { id: `ex_custom_${Date.now()}`, text, enabled: true }];
+        updateExclusionsAndSyncScope(next);
+        setNewExclusionText('');
     };
 
     // Handle switching document type (Proposal vs Contract) and auto-updating scope wording
@@ -355,7 +422,14 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         setSelectedDivision(full.division || 'marine');
         setDocType(full.docType || 'proposal');
         setSections(Array.isArray(full.sections) ? full.sections : []);
-        setScopeOfWork(full.scopeOfWork || '');
+        const loadedScope = full.scopeOfWork || '';
+        setScopeOfWork(loadedScope);
+        const parsedExcl = parseExclusionsFromScope(loadedScope);
+        if (parsedExcl) {
+            setExclusionItems(parsedExcl);
+        } else {
+            setExclusionItems(getDefaultExclusionsForDivision(full.division || selectedDivision));
+        }
         setAiEstimatedTotal(Number(full.aiEstimatedTotal || full.totalPrice) || 0);
         setOtherWorkCost(full.otherWorkCost || '');
         setOtherWorkDescription(full.otherWorkDescription || '');
@@ -514,6 +588,15 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         setOtherWorkCost('');
         setOtherWorkDescription('');
         setShowProjectSummary(true);
+        // Smart default exclusions for CAD import: auto-uncheck "Existing Fence Removal" if demo IS included in the CAD sketch!
+        const cadHasDemo = (cadImportPayload.sections || []).some(s =>
+            (s.selectedItems || []).includes('demolition_fence') || /demo/i.test(s.description || '')
+        );
+        setExclusionItems(
+            getDefaultExclusionsForDivision('fencing').map(item =>
+                cadHasDemo && /existing fence removal/i.test(item.text) ? { ...item, enabled: false } : item
+            )
+        );
         const est = Number(cadImportPayload.estimatedTotal) || 0;
         setAiEstimatedTotal(est);
         setFinalPriceInput(est > 0 ? formatUSD(est) : '');
@@ -1244,6 +1327,10 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
                 projectDesc += `${aiSpecialNotes.trim()}\n`;
             }
 
+            const userSelectedExclusions = exclusionItems
+                .filter(e => e.enabled && e.text.trim().length > 0)
+                .map(e => e.text.trim());
+
             const isContractDoc = docType === 'contract';
             const isFencingDoc = selectedDivision === 'fencing';
             let systemPrompt = '';
@@ -1254,21 +1341,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
                     : aiTone === 'concise'
                         ? 'WRITING STYLE — CONCISE & DIRECT: Keep every sentence crisp, clear, and direct with zero fluff. Provide 3 high-impact bullets per section.'
                         : 'WRITING STYLE — EXECUTIVE PRO (POLISHED CLIENT-READY): Write like a premier residential & commercial fencing contractor. Cohesive, authoritative, clear, and tailored strictly to the estimator instructions. Provide 3–4 polished bullets per section.';
-                const hasDemoInScope = /demo|demolici[oó]n|remov|retir|tear\s*down/i.test(`${projectDesc} ${aiSpecialNotes}`);
-                const fencingExclusionsList = hasDemoInScope
-                    ? [
-                        "Permits, Property Surveys, and HOA Approvals",
-                        "Underground Utilities and Obstructions",
-                        "Site Preparation and Landscaping (beyond specified fence line clearing)",
-                        "Unforeseen Site Conditions and Additional Work"
-                    ]
-                    : [
-                        "Permits, Property Surveys, and HOA Approvals",
-                        "Underground Utilities and Obstructions",
-                        "Site Preparation and Landscaping",
-                        "Existing Fence Removal and Disposal",
-                        "Unforeseen Site Conditions and Additional Work"
-                    ];
+                const fencingExclusionsList = userSelectedExclusions;
                 systemPrompt = 'You are a senior residential and commercial fencing estimator for Coastal VA Fencing (100% Fully Insured — NEVER mention any Virginia Class A license or license numbers). Follow all Special Estimator Instructions (translating any Spanish seamlessly into fluent professional English), avoid contradictions (never exclude demolition if demolition is included in the scope), and output strictly valid JSON in polished English.';
                 if (isContractDoc) {
                     prompt = `You are a professional residential and commercial fencing estimator and contract administrator preparing a comprehensive, highly formal and legally binding FENCING INSTALLATION CONTRACT & AGREEMENT for "Coastal VA Fencing", a premier 100% Fully Insured fencing installation contractor.
@@ -1605,25 +1678,13 @@ Return ONLY a valid JSON object matching this exact schema:
                 }
             }
 
-            // Standard Exclusions
-            if (!fullScope.includes("STANDARD EXCLUSIONS:")) {
+            // Standard Exclusions — ALWAYS respect the user's edited exclusion list!
+            if (!fullScope.includes("STANDARD EXCLUSIONS:") && userSelectedExclusions.length > 0) {
                 fullScope += `STANDARD EXCLUSIONS:\n`;
                 if (isFencingDoc) {
-                    const fencingExclusionsList = [
-                        "Permits, Property Surveys, and HOA Approvals",
-                        "Underground Utilities and Obstructions",
-                        "Site Preparation and Landscaping",
-                        "Existing Fence Removal and Disposal",
-                        "Unforeseen Site Conditions and Additional Work"
-                    ];
-                    if (Array.isArray(parsed.exclusions) && parsed.exclusions.length > 0) {
-                        parsed.exclusions.forEach((e: string) => {
-                            const clean = e.replace(/^[-*•\d\.)\s]+/, '').trim();
-                            if (clean) fullScope += `- ${clean}\n`;
-                        });
-                    } else {
-                        fencingExclusionsList.forEach(e => { fullScope += `- ${e}\n`; });
-                    }
+                    userSelectedExclusions.forEach((e: string) => {
+                        fullScope += `- ${e}\n`;
+                    });
                 } else {
                     if (Array.isArray(parsed.exclusions) && parsed.exclusions.length > 0) {
                         parsed.exclusions.forEach((e: string) => {
@@ -1635,19 +1696,11 @@ Return ONLY a valid JSON object matching this exact schema:
                             .split('\n')
                             .map((l: string) => l.replace(/^[-*•\d\.)\s]+/, '').trim())
                             .filter((l: string) => l.length > 0);
-                        if (exclLines.length > 0) {
-                            exclLines.forEach((l: string) => { fullScope += `- ${l}\n`; });
-                        } else {
-                            fullScope += `- Permits, regulatory filings, and engineering drawings (unless specifically noted)\n`;
-                            fullScope += `- Geotechnical soil testing or environmental surveys\n`;
-                            fullScope += `- Hidden subsurface or underwater obstructions\n`;
-                            fullScope += `- Electrical service connection / high-voltage utility tie-ins beyond rough-in\n`;
-                        }
+                        exclLines.forEach((l: string) => { fullScope += `- ${l}\n`; });
                     } else {
-                        fullScope += `- Permits, regulatory filings, and engineering drawings (unless specifically noted)\n`;
-                        fullScope += `- Geotechnical soil testing or environmental surveys\n`;
-                        fullScope += `- Hidden subsurface or underwater obstructions\n`;
-                        fullScope += `- Electrical service connection / high-voltage utility tie-ins beyond rough-in\n`;
+                        userSelectedExclusions.forEach((e: string) => {
+                            fullScope += `- ${e}\n`;
+                        });
                     }
                 }
             }
@@ -2132,6 +2185,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
 
         if (isFencing) {
             // Clean out any accidental marine company names or licenses if present in scopeOfWork
+            // (NEVER overwrite the user's edited STANDARD EXCLUSIONS!)
             displayScope = displayScope
                 .replace(/Coastal VA Marine Construction LLC/gi, 'Coastal VA Fencing')
                 .replace(/Coastal VA Marine Construction/gi, 'Coastal VA Fencing')
@@ -2139,16 +2193,6 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                 .replace(/\(?VA Class A Lic #2705188660 • 100% Fully Insured\)?/gi, '(100% Fully Insured)')
                 .replace(/Class A Lic #2705188660/gi, '100% Fully Insured')
                 .replace(/Lic #2705188660/gi, '');
-
-            const fencingExclusions = "STANDARD EXCLUSIONS:\n- Permits, Property Surveys, and HOA Approvals\n- Underground Utilities and Obstructions\n- Site Preparation and Landscaping\n- Existing Fence Removal and Disposal\n- Unforeseen Site Conditions and Additional Work";
-            if (displayScope.includes("STANDARD EXCLUSIONS:")) {
-                const parts = displayScope.split(/STANDARD EXCLUSIONS:/i);
-                if (!parts[1].includes("Permits, Property Surveys, and HOA Approvals")) {
-                    displayScope = parts[0].trimEnd() + "\n\n" + fencingExclusions;
-                }
-            } else {
-                displayScope = displayScope.trimEnd() + "\n\n" + fencingExclusions;
-            }
         }
         // Render structured executive scope with full-line bold headings, inline **bold** segments, visual spacing, and bullet indentation
         const rawParagraphs = displayScope.split('\n');
@@ -3648,6 +3692,110 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                 </div>
                             </div>
                         )}
+
+                        {/* ── EDITABLE EXCLUSIONS MANAGER (Fencing & Marine — Syncs Live with Scope & PDF!) ── */}
+                        <div className="mb-4 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-xs">
+                            <button
+                                type="button"
+                                onClick={() => setShowExclusionsEditor(prev => !prev)}
+                                className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 bg-slate-50/90 hover:bg-slate-100/80 transition-colors text-left"
+                            >
+                                <div className="flex items-center gap-2 min-w-0">
+                                    <Edit3 className={`w-3.5 h-3.5 shrink-0 ${selectedDivision === 'fencing' ? 'text-emerald-600' : 'text-cyan-600'}`} />
+                                    <span className="text-[11px] font-black uppercase tracking-wider text-slate-700">
+                                        Exclusions (Editable)
+                                    </span>
+                                    <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700">
+                                        {exclusionItems.filter(e => e.enabled).length} activas
+                                    </span>
+                                </div>
+                                <span className="text-[10px] font-black uppercase text-cyan-600 shrink-0">
+                                    {showExclusionsEditor ? 'Ocultar ▲' : 'Editar ▼'}
+                                </span>
+                            </button>
+
+                            {showExclusionsEditor && (
+                                <div className="p-3 space-y-2 border-t border-slate-100 bg-white">
+                                    <p className="text-[10px] text-slate-400 font-medium">
+                                        Marca, desmarca, edita o agrega exclusiones. Se aplican al instante en el texto y en el PDF.
+                                    </p>
+
+                                    <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                                        {exclusionItems.map((item) => (
+                                            <div key={item.id} className="flex items-center gap-1.5 bg-slate-50 border border-slate-200/80 rounded-xl px-2.5 py-1.5">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={item.enabled}
+                                                    onChange={e => {
+                                                        const next = exclusionItems.map(x =>
+                                                            x.id === item.id ? { ...x, enabled: e.target.checked } : x
+                                                        );
+                                                        updateExclusionsAndSyncScope(next);
+                                                    }}
+                                                    className="w-4 h-4 accent-emerald-600 cursor-pointer shrink-0"
+                                                />
+                                                <input
+                                                    type="text"
+                                                    value={item.text}
+                                                    onChange={e => {
+                                                        const next = exclusionItems.map(x =>
+                                                            x.id === item.id ? { ...x, text: e.target.value } : x
+                                                        );
+                                                        updateExclusionsAndSyncScope(next);
+                                                    }}
+                                                    className={`flex-1 bg-transparent text-xs font-semibold outline-none ${
+                                                        item.enabled ? 'text-slate-800' : 'text-slate-400 line-through'
+                                                    }`}
+                                                />
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        const next = exclusionItems.filter(x => x.id !== item.id);
+                                                        updateExclusionsAndSyncScope(next);
+                                                    }}
+                                                    className="p-1 text-slate-300 hover:text-rose-500 shrink-0"
+                                                    title="Remove exclusion"
+                                                >
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+
+                                    {/* Add New Custom Exclusion */}
+                                    <div className="flex items-center gap-1.5 pt-1">
+                                        <input
+                                            type="text"
+                                            value={newExclusionText}
+                                            onChange={e => setNewExclusionText(e.target.value)}
+                                            onKeyDown={e => {
+                                                if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    handleAddCustomExclusion();
+                                                }
+                                            }}
+                                            placeholder="Agregar exclusión personalizada..."
+                                            className="flex-1 bg-slate-50 border border-slate-200 focus:border-cyan-400 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 outline-none"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={handleAddCustomExclusion}
+                                            className="bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shrink-0"
+                                        >
+                                            <Plus className="w-3 h-3" /> Add
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => updateExclusionsAndSyncScope(getDefaultExclusionsForDivision(selectedDivision))}
+                                            className="bg-slate-100 hover:bg-slate-200 text-slate-600 px-2.5 py-1.5 rounded-xl text-[10px] font-bold shrink-0"
+                                            title="Restaurar exclusiones por defecto"
+                                        >
+                                            Reset
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
 
                         {proposalReady ? (
                             <div className="flex flex-col gap-4">

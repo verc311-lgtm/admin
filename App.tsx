@@ -1066,12 +1066,39 @@ const App: React.FC = () => {
         pm_data: pmData,
         ...extraFields
       });
-      const { error } = await supabase.from('cva_projects').update(safePayload).eq('id', projectId);
 
-      if (error) throw error;
-      await fetchData();
+      // Automatic retry on transient network / AbortError glitches (up to 3 attempts)
+      let lastError: any = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const { error } = await supabase.from('cva_projects').update(safePayload).eq('id', projectId);
+          if (!error) {
+            lastError = null;
+            break;
+          }
+          lastError = error;
+          const isTransient = /abort|timeout|fetch|network|504|544/i.test(String(error.message || ''));
+          if (!isTransient || attempt === 3) break;
+          await new Promise(r => setTimeout(r, 400 * attempt));
+        } catch (attemptErr: any) {
+          lastError = attemptErr;
+          const isTransient = /abort|timeout|fetch|network/i.test(String(attemptErr?.message || attemptErr?.name || ''));
+          if (!isTransient || attempt === 3) break;
+          await new Promise(r => setTimeout(r, 400 * attempt));
+        }
+      }
+
+      if (lastError) throw lastError;
+
+      // Update local state immediately so UI never flickers even if background refresh is busy
+      setProjects(prev => prev.map(p => (
+        p.id === projectId
+          ? { ...p, pipelineStage: stage, pm_data: pmData, ...extraFields }
+          : p
+      )));
+      fetchData(true);
     } catch (err: any) {
-      alert("Error updating project data: " + err.message);
+      alert("Error updating project data: " + (err?.message || String(err)));
       setSyncError(true);
       setIsSyncing(false);
     }
@@ -1483,10 +1510,7 @@ const App: React.FC = () => {
                       pm.checklist = { ...pm.checklist, createProposal: true };
                       const currStage = proj.pipelineStage || 'NEW LEAD';
                       const nextStage = (currStage === 'NEW LEAD' || currStage === 'AWAITING PROPOSAL' || currStage === 'SITE VISIT') ? 'PROPOSAL' : currStage;
-                      const extra: Partial<Project> = saved.totalPrice > 0
-                        ? { totalAmount: saved.totalPrice, balance: Math.max(0, saved.totalPrice - (proj.paidAmount || 0)) }
-                        : {};
-                      await handleUpdateProjectPM(proj.id, nextStage, JSON.stringify(pm), extra);
+                      await handleUpdateProjectPM(proj.id, nextStage, JSON.stringify(pm));
                     }}
                     onConvertToContract={async (saved) => {
                       if (!saved.projectId) return;
@@ -1502,8 +1526,6 @@ const App: React.FC = () => {
                         scope: saved.scopeOfWork,
                         price: saved.totalPrice,
                         status: 'Accepted',
-                        approvedDate: today,
-                        approvedAmount: saved.totalPrice,
                         aiProposalId: saved.id,
                         docType: 'contract',
                         division: saved.division,
@@ -1516,8 +1538,8 @@ const App: React.FC = () => {
                       pm.contract = {
                         ...pm.contract,
                         number: saved.proposalNumber,
-                        date: today,
-                        amount: saved.totalPrice,
+                        date: pm.contract?.date || today,
+                        amount: pm.checklist?.signContract ? (pm.contract?.amount || proj.totalAmount || 0) : 0,
                         signed: pm.contract?.signed || false,
                         notes: saved.projectTitle,
                         aiProposalId: saved.id
@@ -1526,10 +1548,7 @@ const App: React.FC = () => {
                       const currStage = proj.pipelineStage || 'NEW LEAD';
                       const earlyStages = ['NEW LEAD', 'AWAITING PROPOSAL', 'SITE VISIT', 'PROPOSAL', 'OSCAR APPROVED', 'PROPOSAL SENT'];
                       const nextStage = earlyStages.includes(currStage) ? 'APPROVED' : currStage;
-                      const extra: Partial<Project> = saved.totalPrice > 0
-                        ? { totalAmount: saved.totalPrice, balance: Math.max(0, saved.totalPrice - (proj.paidAmount || 0)) }
-                        : {};
-                      await handleUpdateProjectPM(proj.id, nextStage, JSON.stringify(pm), extra);
+                      await handleUpdateProjectPM(proj.id, nextStage, JSON.stringify(pm));
                     }}
                   />
                 </ErrorBoundary>
