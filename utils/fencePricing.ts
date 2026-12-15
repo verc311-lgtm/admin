@@ -348,6 +348,7 @@ export interface TakeoffFenceInput {
     y1?: number;
     x2?: number;
     y2?: number;
+    label?: string;
     style?: string;
     workMode?: 'new' | 'demo' | 'demo_and_build';
     heightFt?: FenceHeight;
@@ -838,5 +839,177 @@ export const calculateFenceTakeoff = (
         materialList,
         costLines,
         grandTotal
+    };
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CAD SKETCH -> FORMAL PROPOSAL CONVERTER (Matches AI Estimator Section Format)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface CADProposalSectionDraft {
+    id: string;
+    type: string;
+    dimensions: string;
+    selectedItems: string[];
+    description: string;
+    price: number;
+}
+
+export interface CADProposalDraft {
+    projectTitle: string;
+    sections: CADProposalSectionDraft[];
+    aiSpecialNotes: string;
+    estimatedTotal: number;
+    sketchPhotoUrl?: string;
+}
+
+const getCatalogItemIdForMaterialHeight = (material: FenceMaterialKey, heightFt: FenceHeight): string => {
+    const prefixMap: Record<FenceMaterialKey, string> = {
+        chainlink: 'chain_link',
+        wood: 'wood_fence',
+        vinyl: 'vinyl_fence',
+        aluminum: 'aluminum_fence',
+        custom: 'custom_fence'
+    };
+    return `${prefixMap[material]}_${heightFt}`;
+};
+
+export const buildProposalDraftFromFenceSketch = (
+    elements: TakeoffFenceInput[],
+    rates: FenceRates,
+    sketchNotes?: string,
+    sketchPhotoUrl?: string
+): CADProposalDraft => {
+    const takeoff = calculateFenceTakeoff(elements, rates);
+    const sections: CADProposalSectionDraft[] = [];
+    const baseTs = Date.now();
+    let seq = 1;
+
+    // Collect individual run lengths for crisp descriptions like "(72FT × 6FT) + (20FT × 6FT)"
+    const demoRuns: string[] = [];
+    const buildRunsByKey = new Map<string, string[]>();
+    const singleGateWidths: string[] = [];
+    const doubleGateWidths: string[] = [];
+
+    for (const el of elements) {
+        if (el.kind === 'gate') {
+            const wStr = el.widthFt ? `${el.widthFt}FT` : (el.gateType === 'double' ? '10FT' : '4FT');
+            if (el.gateType === 'double') doubleGateWidths.push(wStr);
+            else singleGateWidths.push(wStr);
+            continue;
+        }
+        if (el.kind !== 'fence') continue;
+        const lf = parseFloat(String(el.lengthFt || '0'));
+        if (isNaN(lf) || lf <= 0) continue;
+        const mode = el.workMode || (el.style === 'demo' ? 'demo' : 'new');
+        const h: FenceHeight = el.heightFt === '4ft' || el.heightFt === '8ft' ? el.heightFt : '6ft';
+        const customTag = el.label ? ` ${el.label}` : '';
+        if (mode === 'demo' || mode === 'demo_and_build') {
+            demoRuns.push(`${lf}FT${customTag}`);
+        }
+        if (mode !== 'demo') {
+            const mat: FenceMaterialKey =
+                el.style === 'vinyl' || el.style === 'chainlink' || el.style === 'aluminum' || el.style === 'wood' || el.style === 'custom'
+                    ? el.style
+                    : 'wood';
+            const k = `${mat}__${h}`;
+            const list = buildRunsByKey.get(k) || [];
+            list.push(`(${lf}FT × ${h.toUpperCase()}${customTag})`);
+            buildRunsByKey.set(k, list);
+        }
+    }
+
+    // 1. Existing Fence Demolition section (when present)
+    if (takeoff.totalDemoLF > 0) {
+        const demoPrice = Math.round(takeoff.totalDemoLF * rates.demo * 100) / 100;
+        const runsNote = demoRuns.length > 0 ? ` — Runs: ${demoRuns.join(' + ')}` : '';
+        sections.push({
+            id: `cad_${baseTs}_${seq++}`,
+            type: 'Fence',
+            dimensions: String(takeoff.totalDemoLF),
+            selectedItems: ['demolition_fence'],
+            description: `Demolition and disposal of existing fence${runsNote}`,
+            price: demoPrice
+        });
+    }
+
+    // 2. New Fence Build sections grouped by Material + Height
+    for (const grp of takeoff.groups) {
+        const unitPrice = getRateForMaterialHeight(rates, grp.material, grp.heightFt);
+        const subtotal = Math.round(grp.totalLF * unitPrice * 100) / 100;
+        const runsList = buildRunsByKey.get(`${grp.material}__${grp.heightFt}`) || [];
+        const runsDesc = runsList.length > 0 ? ` — ${runsList.join(' + ')}` : '';
+        sections.push({
+            id: `cad_${baseTs}_${seq++}`,
+            type: 'Fence',
+            dimensions: String(grp.totalLF),
+            selectedItems: [getCatalogItemIdForMaterialHeight(grp.material, grp.heightFt)],
+            description: `NEW ${grp.materialName.toUpperCase()} (${grp.heightFt.toUpperCase()})${runsDesc}`,
+            price: subtotal
+        });
+    }
+
+    // 3. Single Gate(s)
+    if (takeoff.singleGates > 0) {
+        const gPrice = Math.round(takeoff.singleGates * rates.gate_single * 100) / 100;
+        const wDesc = singleGateWidths.length > 0 ? singleGateWidths.join(' + ') : '4FT';
+        sections.push({
+            id: `cad_${baseTs}_${seq++}`,
+            type: 'Fence',
+            dimensions: String(takeoff.singleGates),
+            selectedItems: ['gate_single'],
+            description: `SINGLE GATE (${wDesc} × ${takeoff.heightsSummary.toUpperCase()}) — Heavy-duty hinges & latch`,
+            price: gPrice
+        });
+    }
+
+    // 4. Double Gate(s)
+    if (takeoff.doubleGates > 0) {
+        const gPrice = Math.round(takeoff.doubleGates * rates.gate_double * 100) / 100;
+        const wDesc = doubleGateWidths.length > 0 ? doubleGateWidths.join(' + ') : '10FT';
+        sections.push({
+            id: `cad_${baseTs}_${seq++}`,
+            type: 'Fence',
+            dimensions: String(takeoff.doubleGates),
+            selectedItems: ['gate_double'],
+            description: `DOUBLE GATE (${wDesc} × ${takeoff.heightsSummary.toUpperCase()}) — Dual-leaf frame, heavy-duty hinges, latch & drop rod`,
+            price: gPrice
+        });
+    }
+
+    // Build crisp AI estimator context notes so AI generates a 100% coherent formal proposal
+    const noteLines: string[] = [];
+    noteLines.push('CAD BLUEPRINT MEASUREMENTS & SCOPE:');
+    if (takeoff.totalDemoLF > 0) {
+        noteLines.push(`- Existing Fence Demolition & Haul-Away: ${takeoff.totalDemoLF} LF${demoRuns.length ? ` (${demoRuns.join(' + ')})` : ''}`);
+    }
+    for (const grp of takeoff.groups) {
+        const runsList = buildRunsByKey.get(`${grp.material}__${grp.heightFt}`) || [];
+        noteLines.push(`- New ${grp.materialName} (${grp.heightFt} height): ${grp.totalLF} LF total${runsList.length ? ` — ${runsList.join(' + ')}` : ''} (~${grp.panels} sections)`);
+    }
+    if (takeoff.totalPosts > 0) {
+        noteLines.push(`- Structural Posts set in concrete: ${takeoff.totalPosts} posts total (${takeoff.cornerPosts} corner, ${takeoff.endPosts} end, ${takeoff.linePosts} line, ${takeoff.gatePosts} reinforced gate posts; ~${takeoff.concreteBags} bags concrete)`);
+    }
+    if (takeoff.singleGates > 0) {
+        noteLines.push(`- Single Walk Gate(s): ${takeoff.singleGates} (${singleGateWidths.join(', ')}) × ${takeoff.heightsSummary} with heavy-duty hardware`);
+    }
+    if (takeoff.doubleGates > 0) {
+        noteLines.push(`- Double Drive Gate(s): ${takeoff.doubleGates} (${doubleGateWidths.join(', ')}) × ${takeoff.heightsSummary} with heavy-duty hinges, latch, and drop rod`);
+    }
+    if (sketchNotes && sketchNotes.trim()) {
+        noteLines.push(`- Field Sketch Notes: ${sketchNotes.trim()}`);
+    }
+
+    const primaryMaterialLabel = takeoff.groups.length === 1
+        ? takeoff.groups[0].materialName
+        : 'Residential Fencing';
+    const projectTitle = `${primaryMaterialLabel} Installation Proposal`;
+
+    return {
+        projectTitle,
+        sections,
+        aiSpecialNotes: noteLines.join('\n'),
+        estimatedTotal: takeoff.grandTotal,
+        sketchPhotoUrl
     };
 };

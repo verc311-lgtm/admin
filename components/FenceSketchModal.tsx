@@ -136,6 +136,7 @@ interface FenceSketchModalProps {
     isOpen: boolean;
     onClose: () => void;
     onSave: (sketchData: FenceSketchData, previewDataUrl: string) => Promise<void> | void;
+    onCreateProposal?: (sketchData: FenceSketchData, previewDataUrl: string, rates: FenceRates) => Promise<void> | void;
     initialData?: FenceSketchData | null;
     clientName?: string;
     projectAddress?: string;
@@ -326,6 +327,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
     isOpen,
     onClose,
     onSave,
+    onCreateProposal,
     initialData,
     clientName,
     projectAddress
@@ -1319,6 +1321,39 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                 await onSave(payload, previewUrl);
             } catch (err) {
                 console.error('Error saving sketch:', err);
+                setSelectedId(prevSelected);
+            } finally {
+                setIsSaving(false);
+            }
+        }, 30);
+    };
+
+    const handleCreateProposalFromSketch = async () => {
+        if (!onCreateProposal || isSaving) return;
+        const hasFenceOrGate = elements.some(e => e.kind === 'fence' || e.kind === 'gate');
+        if (!hasFenceOrGate) {
+            alert('Draw at least one fence run or gate on the canvas before creating a formal proposal.');
+            return;
+        }
+        setIsSaving(true);
+        const prevSelected = selectedId;
+        setSelectedId(null);
+        setHoverPoint(null);
+        setShowTakeoffModal(false);
+        setTimeout(async () => {
+            try {
+                const previewUrl = await exportCanvasToPng(true);
+                const payload: FenceSketchData = {
+                    elements,
+                    notes: sketchNotes,
+                    backgroundImage: bgImage,
+                    scaleFtPerSquare,
+                    updatedAt: new Date().toISOString(),
+                    summary: computeSketchSummary(elements)
+                };
+                await onCreateProposal(payload, previewUrl, fenceRates);
+            } catch (err) {
+                console.error('Error converting sketch to proposal:', err);
                 setSelectedId(prevSelected);
             } finally {
                 setIsSaving(false);
@@ -2563,6 +2598,18 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                         <FileText className="w-3.5 h-3.5 text-cyan-400" />
                         <span className="hidden sm:inline">PDF</span>
                     </button>
+                    {onCreateProposal && (
+                        <button
+                            type="button"
+                            onClick={handleCreateProposalFromSketch}
+                            disabled={isSaving || !elements.some(e => e.kind === 'fence' || e.kind === 'gate')}
+                            className="bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-45 disabled:cursor-not-allowed active:scale-95 text-white px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-lg shadow-cyan-500/25 min-h-[38px]"
+                            title="Save sketch & convert measurements + prices into a formal Fencing Proposal"
+                        >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>Create Proposal</span>
+                        </button>
+                    )}
                     <button
                         type="button"
                         onClick={handleSaveSketch}
@@ -3835,7 +3882,7 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             </div>
                         </div>
 
-                        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+                        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
                             <button
                                 type="button"
                                 onClick={() => setShowTakeoffModal(false)}
@@ -3843,16 +3890,28 @@ const FenceSketchModal: React.FC<FenceSketchModalProps> = ({
                             >
                                 Close
                             </button>
-                            <button
-                                type="button"
-                                onClick={() => {
-                                    setShowTakeoffModal(false);
-                                    handleDownloadPdf();
-                                }}
-                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
-                            >
-                                <FileText className="w-4 h-4" /> Download 2-Page PDF Report
-                            </button>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {onCreateProposal && (
+                                    <button
+                                        type="button"
+                                        onClick={handleCreateProposalFromSketch}
+                                        disabled={isSaving || !elements.some(e => e.kind === 'fence' || e.kind === 'gate')}
+                                        className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 disabled:opacity-50 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
+                                    >
+                                        <Sparkles className="w-4 h-4" /> Convert to Formal Proposal
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setShowTakeoffModal(false);
+                                        handleDownloadPdf();
+                                    }}
+                                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow"
+                                >
+                                    <FileText className="w-4 h-4" /> Download 2-Page PDF Report
+                                </button>
+                            </div>
                         </div>
                     </div>
                 </div>

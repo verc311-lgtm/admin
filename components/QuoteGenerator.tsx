@@ -68,6 +68,15 @@ export interface LinkedProjectContext {
     division: 'marine' | 'fencing';
 }
 
+export interface CADProposalImportPayload {
+    nonce: number;
+    projectTitle: string;
+    sections: QuoteSection[];
+    aiSpecialNotes: string;
+    estimatedTotal: number;
+    sketchPhotoUrl?: string;
+}
+
 interface QuoteGeneratorProps {
     activeDivision?: 'marine' | 'fencing' | 'all';
     onDivisionChange?: (division: 'marine' | 'fencing') => void;
@@ -77,6 +86,7 @@ interface QuoteGeneratorProps {
     initialProposalId?: string | null;
     fallbackProposal?: Partial<SavedProposalFull> | null;
     openRequestNonce?: number;
+    cadImportPayload?: CADProposalImportPayload | null;
     onProposalSaved?: (saved: SavedProposalFull) => Promise<void> | void;
     onConvertToContract?: (saved: SavedProposalFull) => Promise<void> | void;
 }
@@ -101,6 +111,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     initialProposalId = null,
     fallbackProposal = null,
     openRequestNonce = 0,
+    cadImportPayload = null,
     onProposalSaved,
     onConvertToContract
 }) => {
@@ -226,6 +237,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     );
     const [saveToast, setSaveToast] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
     const hydratedProjectKeyRef = useRef<string>('');
+    const lastAppliedCadNonceRef = useRef<number>(0);
 
     // Sync when system activeDivision changes from props (only when not locked to an embedded linkedProject)
     useEffect(() => {
@@ -394,10 +406,15 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         };
 
         const hydrate = async () => {
-            const shouldHydrateForm = hydratedProjectKeyRef.current !== key;
+            const hasPendingCadImport = Boolean(
+                cadImportPayload &&
+                cadImportPayload.nonce > 0 &&
+                cadImportPayload.nonce !== lastAppliedCadNonceRef.current
+            );
+            const shouldHydrateForm = hydratedProjectKeyRef.current !== key && !hasPendingCadImport;
             hydratedProjectKeyRef.current = key;
 
-            let hydratedSomething = false;
+            let hydratedSomething = hasPendingCadImport;
 
             // STEP 1 (0 ms INSTANT): Hydrate immediately from local cache or project pm_data fallback
             // so clicking "Open Proposal" ALWAYS opens the created proposal instantly, even if cloud is slow!
@@ -470,6 +487,52 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         hydrate();
         return () => { cancelled = true; };
     }, [linkedProject?.id, initialProposalId, openRequestNonce]);
+
+    // Apply incoming CAD Sketch -> Formal Fencing Proposal payload immediately!
+    useEffect(() => {
+        if (!cadImportPayload || !cadImportPayload.nonce) return;
+        if (cadImportPayload.nonce === lastAppliedCadNonceRef.current) return;
+        lastAppliedCadNonceRef.current = cadImportPayload.nonce;
+
+        setSelectedDivision('fencing');
+        setCurrentType('Fence');
+        setDocType('proposal');
+        setManualMode(false);
+        setActiveProposalId(null);
+        setActiveProposalNumber('');
+        setActiveProposalStatus('Draft');
+        setActiveProposalCreatedAt('');
+        if (linkedProject) {
+            setSelectedProjectId(linkedProject.id);
+            setClientName(linkedProject.clientName || '');
+            setClientAddress(linkedProject.address || '');
+        }
+        setProjectTitle(cadImportPayload.projectTitle || 'Residential Fencing Installation Proposal');
+        setSections(Array.isArray(cadImportPayload.sections) ? cadImportPayload.sections : []);
+        setAiSpecialNotes(cadImportPayload.aiSpecialNotes || '');
+        setScopeOfWork('');
+        setOtherWorkCost('');
+        setOtherWorkDescription('');
+        setShowProjectSummary(true);
+        const est = Number(cadImportPayload.estimatedTotal) || 0;
+        setAiEstimatedTotal(est);
+        setFinalPriceInput(est > 0 ? formatUSD(est) : '');
+        setErrorMsg('');
+
+        if (cadImportPayload.sketchPhotoUrl) {
+            setAttachedPhotos([{
+                id: `cad_blueprint_${cadImportPayload.nonce}`,
+                dataUrl: cadImportPayload.sketchPhotoUrl,
+                name: 'Fencing CAD Layout Blueprint.jpg',
+                caption: 'Fencing CAD Layout Blueprint'
+            }]);
+        }
+
+        showToast(
+            'success',
+            `CAD Sketch imported (${cadImportPayload.sections.length} sections • $${formatUSD(est)}) — Click "Generate Fencing Proposal with AI"!`
+        );
+    }, [cadImportPayload?.nonce]);
 
     const handleLoadSavedProposal = async (id: string) => {
         setIsLoadingSaved(true);

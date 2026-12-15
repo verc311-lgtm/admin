@@ -11,8 +11,9 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { FenceSketchData } from './FenceSketchModal';
-import type { LinkedProjectContext } from './QuoteGenerator';
+import type { LinkedProjectContext, CADProposalImportPayload } from './QuoteGenerator';
 import { SavedProposalFull } from '../utils/savedProposals';
+import { buildProposalDraftFromFenceSketch, loadLiveFenceRates, FenceRates } from '../utils/fencePricing';
 import {
     ProjectFileFolder,
     ProjectFileItem,
@@ -285,6 +286,7 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [proposalEditorMode, setProposalEditorMode] = useState<'ai' | 'classic'>('ai');
     const [activeAIProposalId, setActiveAIProposalId] = useState<string | null>(null);
     const [proposalOpenNonce, setProposalOpenNonce] = useState<number>(0);
+    const [cadProposalImport, setCadProposalImport] = useState<CADProposalImportPayload | null>(null);
     const [reviewProposalModal, setReviewProposalModal] = useState<{
         proposalNumber: string;
         title: string;
@@ -957,6 +959,53 @@ const Schedule: React.FC<ScheduleProps> = ({
         setSketchModalOpen(false);
     };
 
+    // Save Fencing CAD Sketch & immediately convert into a Formal Fencing Proposal inside AI Estimator!
+    const handleCreateProposalFromFenceSketch = async (
+        sketchData: FenceSketchData,
+        previewDataUrl: string,
+        rates: FenceRates
+    ) => {
+        await handleSaveFenceSketch(sketchData, previewDataUrl);
+        if (!selectedProject) return;
+        const draft = buildProposalDraftFromFenceSketch(
+            sketchData.elements || [],
+            rates,
+            sketchData.notes,
+            previewDataUrl
+        );
+        setCadProposalImport({
+            nonce: Date.now(),
+            ...draft
+        });
+        setActiveAIProposalId(null);
+        setProposalEditorMode('ai');
+        setProjectDetailTab('Proposal');
+    };
+
+    // Convert an already-saved Fencing CAD Sketch on the open project into a Formal Proposal (1-click!)
+    const handleImportSavedSketchToProposal = async () => {
+        if (!selectedProject) return;
+        const pm = getPMData(selectedProject);
+        if (!pm.fenceSketch || !Array.isArray(pm.fenceSketch.elements) || pm.fenceSketch.elements.length === 0) {
+            alert('No Fencing CAD sketch found yet. Draw a fence sketch first.');
+            return;
+        }
+        const liveRates = await loadLiveFenceRates();
+        const draft = buildProposalDraftFromFenceSketch(
+            pm.fenceSketch.elements,
+            liveRates,
+            pm.fenceSketch.notes,
+            pm.fenceSketchImage
+        );
+        setCadProposalImport({
+            nonce: Date.now(),
+            ...draft
+        });
+        setActiveAIProposalId(null);
+        setProposalEditorMode('ai');
+        setProjectDetailTab('Proposal');
+    };
+
     const handleOpenEditLead = () => {
         if (!selectedProject) return;
         const pm = getPMData(selectedProject);
@@ -1222,6 +1271,7 @@ const Schedule: React.FC<ScheduleProps> = ({
         setProjectDetailTab('Overview');
         setProposalEditorMode('ai');
         setActiveAIProposalId(null);
+        setCadProposalImport(null);
         const pm = getPMData(project);
 
         // Populate forms with project data
@@ -3406,17 +3456,30 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                                 Fencing Layout Sketch / Croquis
                                                             </h4>
                                                         </div>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                setSketchTargetMode('selected_project');
-                                                                setSketchModalOpen(true);
-                                                            }}
-                                                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all"
-                                                        >
-                                                            <PenTool className="w-3.5 h-3.5" />
-                                                            {sketch ? 'Edit Sketch' : 'Draw Fence Sketch'}
-                                                        </button>
+                                                        <div className="flex flex-wrap items-center gap-2">
+                                                            {sketch && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={handleImportSavedSketchToProposal}
+                                                                    className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all"
+                                                                    title="Convert CAD measurements & prices into a formal Fencing Proposal"
+                                                                >
+                                                                    <FileText className="w-3.5 h-3.5" />
+                                                                    Create Proposal
+                                                                </button>
+                                                            )}
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    setSketchTargetMode('selected_project');
+                                                                    setSketchModalOpen(true);
+                                                                }}
+                                                                className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all"
+                                                            >
+                                                                <PenTool className="w-3.5 h-3.5" />
+                                                                {sketch ? 'Edit Sketch' : 'Draw Fence Sketch'}
+                                                            </button>
+                                                        </div>
                                                     </div>
 
                                                     {sketch ? (
@@ -3761,16 +3824,29 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 </button>
                                             </div>
                                         </div>
-                                        {getPMData(selectedProject).contract?.aiProposalId && (
-                                            <button
-                                                type="button"
-                                                onClick={() => setProjectDetailTab('Contract')}
-                                                className="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-black flex items-center gap-1.5"
-                                            >
-                                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                                Go to Contract Sign-Off Tab
-                                            </button>
-                                        )}
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            {isProjectFencing(selectedProject) && getPMData(selectedProject).fenceSketch && (
+                                                <button
+                                                    type="button"
+                                                    onClick={handleImportSavedSketchToProposal}
+                                                    className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all active:scale-95"
+                                                    title="Load measurements, demolition, gates & prices directly from your Fencing CAD Sketch"
+                                                >
+                                                    <PenTool className="w-3.5 h-3.5" />
+                                                    Import from CAD Sketch
+                                                </button>
+                                            )}
+                                            {getPMData(selectedProject).contract?.aiProposalId && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setProjectDetailTab('Contract')}
+                                                    className="px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-black flex items-center gap-1.5"
+                                                >
+                                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                                    Go to Contract Sign-Off Tab
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
 
                                     {proposalEditorMode === 'ai' ? (
@@ -3783,6 +3859,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 initialProposalId={activeAIProposalId || getPMData(selectedProject).proposal?.aiProposalId || null}
                                                 fallbackProposal={fallbackProposalForEstimator}
                                                 openRequestNonce={proposalOpenNonce}
+                                                cadImportPayload={cadProposalImport}
                                                 onProposalSaved={handleAIProposalSaved}
                                                 onConvertToContract={handleAIConvertToContract}
                                             />
@@ -5837,6 +5914,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                         isOpen={sketchModalOpen}
                         onClose={() => setSketchModalOpen(false)}
                         onSave={handleSaveFenceSketch}
+                        onCreateProposal={sketchTargetMode === 'selected_project' ? handleCreateProposalFromFenceSketch : undefined}
                         initialData={activeSketchInitialData}
                         clientName={
                             sketchTargetMode === 'new_lead'
