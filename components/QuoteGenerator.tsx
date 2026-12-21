@@ -251,6 +251,8 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     const [scopeOfWork, setScopeOfWork] = useState('');
     const [aiEstimatedTotal, setAiEstimatedTotal] = useState<number>(0);
     const [finalPriceInput, setFinalPriceInput] = useState<string>('');
+    const [downPaymentEnabled, setDownPaymentEnabled] = useState<boolean>(false);
+    const [downPaymentPercent, setDownPaymentPercent] = useState<number>(10);
     const [errorMsg, setErrorMsg] = useState('');
 
     // Keep formatted Final Price text box (with commas, e.g. 11,814) synced whenever aiEstimatedTotal changes programmatically
@@ -435,6 +437,12 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         setOtherWorkDescription(full.otherWorkDescription || '');
         setShowProjectSummary(full.showProjectSummary !== false);
         setManualMode(Boolean(full.manualMode));
+        setDownPaymentEnabled(Boolean(full.downPaymentEnabled));
+        setDownPaymentPercent(
+            typeof full.downPaymentPercent === 'number' && full.downPaymentPercent > 0
+                ? full.downPaymentPercent
+                : 10
+        );
         setAttachedPhotos(Array.isArray(full.attachedPhotos) ? full.attachedPhotos : []);
         setErrorMsg('');
     };
@@ -644,6 +652,8 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         setAttachedPhotos([]);
         setProjectTitle('');
         setManualMode(false);
+        setDownPaymentEnabled(false);
+        setDownPaymentPercent(10);
         setErrorMsg('');
         if (linkedProject) {
             setSelectedProjectId(linkedProject.id);
@@ -717,6 +727,8 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
             otherWorkDescription,
             showProjectSummary,
             manualMode,
+            downPaymentEnabled,
+            downPaymentPercent,
             attachedPhotos
         };
 
@@ -2331,6 +2343,8 @@ Return ONLY the polished plain-text document ready for PDF export.`;
             y += 10;
 
             const contractTotal = (aiEstimatedTotal > 0 ? aiEstimatedTotal : grandTotal) || 0;
+            const safeDownPct = downPaymentEnabled ? Math.max(1, Math.min(90, Number(downPaymentPercent) || 10)) : 0;
+            const downPaymentAmount = safeDownPct > 0 ? contractTotal * (safeDownPct / 100) : 0;
             const retainageAmount = contractTotal * 0.10;
             const wordsTotal = numberToEnglishWords(contractTotal);
 
@@ -2411,8 +2425,9 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                 y += 7;
             }
 
-            // Check if there is enough space on this page for Payment Terms and the Contract Table (~112mm)
-            if (y + 112 > height - 25) {
+            // Check if there is enough space on this page for Payment Terms and the Contract Table (~130mm when down payment enabled)
+            const requiredTermsHeight = safeDownPct > 0 ? 132 : 114;
+            if (y + requiredTermsHeight > height - 25) {
                 drawFooter();
                 doc.addPage();
                 drawHeader();
@@ -2429,13 +2444,41 @@ Return ONLY the polished plain-text document ready for PDF export.`;
             doc.setFont("helvetica", "normal");
             doc.setFontSize(8.5);
             doc.setTextColor(BODY[0], BODY[1], BODY[2]);
-            const pLines1 = doc.splitTextToSize("Payments will be made progressively based on the percentage of work completed. Invoices will be issued every Thursday, with payment due on Friday.", width - margin * 2);
-            doc.text(pLines1, margin, y);
-            y += (pLines1.length * 4.2) + 2;
 
-            const pLines2 = doc.splitTextToSize(`A 10% retainage ($${formatUSD(retainageAmount, true)}) will be withheld from all progressive payments and will be paid upon completion of a final inspection and when the Client is 100% satisfied with the work.`, width - margin * 2);
-            doc.text(pLines2, margin, y);
-            y += (pLines2.length * 4.2) + 6;
+            if (safeDownPct > 0) {
+                const dpLines = doc.splitTextToSize(
+                    `1. Down Payment (${safeDownPct}%): A ${safeDownPct}% upfront down payment ($${formatUSD(downPaymentAmount, true)}) is required upon signing this contract to schedule the project and mobilize materials.`,
+                    width - margin * 2
+                );
+                doc.setFont("helvetica", "bold");
+                doc.setTextColor(NAVY[0], NAVY[1], NAVY[2]);
+                doc.text(dpLines, margin, y);
+                y += (dpLines.length * 4.2) + 2;
+
+                doc.setFont("helvetica", "normal");
+                doc.setTextColor(BODY[0], BODY[1], BODY[2]);
+                const pLines1 = doc.splitTextToSize(
+                    "2. Progressive Payments: Following the initial down payment, payments will be made progressively based on the percentage of work completed. Invoices will be issued every Thursday, with payment due on Friday.",
+                    width - margin * 2
+                );
+                doc.text(pLines1, margin, y);
+                y += (pLines1.length * 4.2) + 2;
+
+                const pLines2 = doc.splitTextToSize(
+                    `3. Final Retainage (10%): A 10% retainage ($${formatUSD(retainageAmount, true)}) will be withheld until completion of a final inspection and when the Client is 100% satisfied with the work.`,
+                    width - margin * 2
+                );
+                doc.text(pLines2, margin, y);
+                y += (pLines2.length * 4.2) + 5;
+            } else {
+                const pLines1 = doc.splitTextToSize("Payments will be made progressively based on the percentage of work completed. Invoices will be issued every Thursday, with payment due on Friday.", width - margin * 2);
+                doc.text(pLines1, margin, y);
+                y += (pLines1.length * 4.2) + 2;
+
+                const pLines2 = doc.splitTextToSize(`A 10% retainage ($${formatUSD(retainageAmount, true)}) will be withheld from all progressive payments and will be paid upon completion of a final inspection and when the Client is 100% satisfied with the work.`, width - margin * 2);
+                doc.text(pLines2, margin, y);
+                y += (pLines2.length * 4.2) + 6;
+            }
 
             // ── FORMAL CONTRACT AGREEMENT TABLE (Exact layout from Image 2) ──
             const tblX = margin;
@@ -2449,7 +2492,9 @@ Return ONLY the polished plain-text document ready for PDF export.`;
             const legalLines = doc.splitTextToSize(legalText, tblW - 8);
             const row3H = (legalLines.length * 3.8) + 6;
 
-            const retainageClauseText = `Retainage Terms: A ten percent (10%) retainage of the total contract price ($${formatUSD(retainageAmount, true)}) shall be withheld and will become due and payable upon final inspection and when the Client is 100% satisfied.`;
+            const retainageClauseText = safeDownPct > 0
+                ? `Down Payment & Retainage Terms: A ${safeDownPct}% upfront down payment ($${formatUSD(downPaymentAmount, true)}) is due upon contract signing, followed by progressive payments based on work completed, and a final ten percent (10%) retainage ($${formatUSD(retainageAmount, true)}) withheld until final inspection and when the Client is 100% satisfied.`
+                : `Retainage Terms: A ten percent (10%) retainage of the total contract price ($${formatUSD(retainageAmount, true)}) shall be withheld and will become due and payable upon final inspection and when the Client is 100% satisfied.`;
             const retainageLines = doc.splitTextToSize(retainageClauseText, tblW - 8);
             const row4H = (retainageLines.length * 3.8) + 6;
 
@@ -3534,45 +3579,137 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                             </div>
                         </div>
 
-                        {/* Contract Notice Banner - Marine */}
-                        {docType === 'contract' && selectedDivision === 'marine' && (
-                            <div className="bg-cyan-50/90 border border-cyan-200 rounded-2xl p-3.5 mb-4 text-xs text-cyan-950 flex items-start gap-2.5 shadow-sm">
-                                <Anchor className="w-4 h-4 text-cyan-600 shrink-0 mt-0.5" />
-                                <div className="space-y-0.5">
-                                    <div className="flex items-center gap-2">
-                                        <span className="font-extrabold text-[11px] text-cyan-900 uppercase tracking-wide">
-                                            Marine Contract Mode Active
-                                        </span>
-                                        <span className="bg-cyan-600 text-white text-[9px] font-black px-1.5 py-0.2 rounded uppercase">
-                                            10% Retainage
-                                        </span>
-                                    </div>
-                                    <p className="text-[11px] text-cyan-800 leading-snug">
-                                        Generates a formal Construction Contract & Agreement under <strong>Coastal VA Marine Construction LLC</strong> (VA Class A Lic #2705188660) with progressive invoicing (Thursday / Friday) and 10% retainage (${formatUSD(((aiEstimatedTotal || grandTotal) || 0) * 0.10, true)}) withheld until final inspection and 100% satisfaction.
-                                    </p>
-                                </div>
-                            </div>
-                        )}
+                        {/* Contract Notice Banner & Upfront Down Payment Selector (Marine & Fencing) */}
+                        {docType === 'contract' && (() => {
+                            const isFence = selectedDivision === 'fencing';
+                            const effectiveTotal = (proposalReady && aiEstimatedTotal > 0 ? aiEstimatedTotal : (grandTotal || aiEstimatedTotal)) || 0;
+                            const activeDownPct = downPaymentEnabled ? Math.max(1, Math.min(90, Number(downPaymentPercent) || 10)) : 0;
+                            const downAmt = effectiveTotal * (activeDownPct / 100);
+                            const retainAmt = effectiveTotal * 0.10;
+                            const progressivePct = Math.max(0, 90 - activeDownPct);
+                            const progressiveAmt = Math.max(0, effectiveTotal - downAmt - retainAmt);
 
-                        {/* Contract Notice Banner - Fencing */}
-                        {docType === 'contract' && selectedDivision === 'fencing' && (
-                            <div className="bg-emerald-50/90 border border-emerald-200 rounded-2xl p-3.5 mb-4 text-xs text-emerald-950 flex items-start gap-2.5 shadow-sm">
-                                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                                <div className="space-y-0.5">
-                                    <div className="flex items-center gap-2">
-                                        <span className="font-extrabold text-[11px] text-emerald-900 uppercase tracking-wide">
-                                            Fencing Contract Mode Active
-                                        </span>
-                                        <span className="bg-emerald-600 text-white text-[9px] font-black px-1.5 py-0.2 rounded uppercase">
-                                            10% Retainage
-                                        </span>
+                            return (
+                                <div className={`border rounded-2xl p-3.5 mb-4 text-xs shadow-sm space-y-3 ${
+                                    isFence
+                                        ? 'bg-emerald-50/90 border-emerald-200 text-emerald-950'
+                                        : 'bg-cyan-50/90 border-cyan-200 text-cyan-950'
+                                }`}>
+                                    <div className="flex items-start gap-2.5">
+                                        {isFence
+                                            ? <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                            : <Anchor className="w-4 h-4 text-cyan-600 shrink-0 mt-0.5" />
+                                        }
+                                        <div className="space-y-0.5 flex-1">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                <span className={`font-extrabold text-[11px] uppercase tracking-wide ${isFence ? 'text-emerald-900' : 'text-cyan-900'}`}>
+                                                    {isFence ? 'Fencing Contract Mode Active' : 'Marine Contract Mode Active'}
+                                                </span>
+                                                <span className={`${isFence ? 'bg-emerald-600' : 'bg-cyan-600'} text-white text-[9px] font-black px-1.5 py-0.5 rounded uppercase`}>
+                                                    10% Retainage
+                                                </span>
+                                                {downPaymentEnabled && (
+                                                    <span className="bg-[#0a192f] text-amber-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
+                                                        {activeDownPct}% Down Payment
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <p className={`text-[11px] leading-snug ${isFence ? 'text-emerald-800' : 'text-cyan-800'}`}>
+                                                {isFence ? (
+                                                    <>Generates a formal Fencing Installation Contract & Agreement under <strong>COASTAL VA FENCING</strong> (100% Fully Insured — no license number) with {downPaymentEnabled ? <strong>{activeDownPct}% down payment (${formatUSD(downAmt, true)}), </strong> : null}progressive invoicing and 10% final retainage (${formatUSD(retainAmt, true)}).</>
+                                                ) : (
+                                                    <>Generates a formal Construction Contract & Agreement under <strong>Coastal VA Marine Construction LLC</strong> (VA Class A Lic #2705188660) with {downPaymentEnabled ? <strong>{activeDownPct}% down payment (${formatUSD(downAmt, true)}), </strong> : null}progressive invoicing (Thursday / Friday) and 10% final retainage (${formatUSD(retainAmt, true)}).</>
+                                                )}
+                                            </p>
+                                        </div>
                                     </div>
-                                    <p className="text-[11px] text-emerald-800 leading-snug">
-                                        Generates a formal Fencing Installation Contract & Agreement under <strong>COASTAL VA FENCING</strong> (100% Fully Insured — no license number) with progressive invoicing, 10% retainage (${formatUSD(((aiEstimatedTotal || grandTotal) || 0) * 0.10, true)}), and the 5 standard fencing exclusions.
-                                    </p>
+
+                                    {/* Upfront Down Payment % Toggle Button & Quick Percentage Picker */}
+                                    <div className={`pt-2.5 border-t space-y-2.5 ${isFence ? 'border-emerald-200/80' : 'border-cyan-200/80'}`}>
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const next = !downPaymentEnabled;
+                                                    setDownPaymentEnabled(next);
+                                                    if (next && (!downPaymentPercent || downPaymentPercent <= 0)) {
+                                                        setDownPaymentPercent(10);
+                                                    }
+                                                }}
+                                                className={`px-3 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all active:scale-95 shadow-xs border ${
+                                                    downPaymentEnabled
+                                                        ? 'bg-[#0a192f] text-amber-300 border-slate-800 shadow-md'
+                                                        : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-300'
+                                                }`}
+                                            >
+                                                <DollarSign className="w-3.5 h-3.5" />
+                                                <span>
+                                                    {downPaymentEnabled
+                                                        ? `✓ Down Payment Activo (${activeDownPct}%)`
+                                                        : '+ Agregar Pago al Frente (Down Payment %)'}
+                                                </span>
+                                            </button>
+
+                                            {downPaymentEnabled && (
+                                                <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-xl px-2.5 py-1">
+                                                    <span className="text-[10px] font-black text-slate-400 uppercase">% Frente:</span>
+                                                    <input
+                                                        type="number"
+                                                        min={1}
+                                                        max={90}
+                                                        step={1}
+                                                        value={downPaymentPercent}
+                                                        onChange={e => {
+                                                            const v = parseFloat(e.target.value);
+                                                            setDownPaymentPercent(isNaN(v) ? 0 : Math.min(90, Math.max(0, v)));
+                                                        }}
+                                                        className="w-12 bg-transparent text-xs font-black text-slate-900 text-right outline-none"
+                                                    />
+                                                    <span className="text-xs font-black text-slate-500">%</span>
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        {downPaymentEnabled && (
+                                            <div className="space-y-2">
+                                                <div className="flex flex-wrap items-center gap-1">
+                                                    {[10, 15, 20, 25, 30, 50].map(pct => (
+                                                        <button
+                                                            key={pct}
+                                                            type="button"
+                                                            onClick={() => setDownPaymentPercent(pct)}
+                                                            className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition-all ${
+                                                                downPaymentPercent === pct
+                                                                    ? (isFence ? 'bg-emerald-700 text-white shadow-xs' : 'bg-cyan-700 text-white shadow-xs')
+                                                                    : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
+                                                            }`}
+                                                        >
+                                                            {pct}%
+                                                        </button>
+                                                    ))}
+                                                </div>
+
+                                                {/* Live 3-Step Contract Payment Schedule Preview */}
+                                                <div className="grid grid-cols-3 gap-1.5 bg-white/90 border border-slate-200/90 rounded-xl p-2 text-[10px]">
+                                                    <div className="bg-amber-50 border border-amber-200/80 rounded-lg px-2 py-1.5">
+                                                        <span className="text-[9px] font-black uppercase text-amber-700 block">1. Down Payment ({activeDownPct}%)</span>
+                                                        <span className="font-black text-xs text-slate-900 tabular-nums">${formatUSD(downAmt, true)}</span>
+                                                    </div>
+                                                    <div className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1.5">
+                                                        <span className="text-[9px] font-black uppercase text-slate-500 block">2. Progressive ({progressivePct}%)</span>
+                                                        <span className="font-black text-xs text-slate-900 tabular-nums">${formatUSD(progressiveAmt, true)}</span>
+                                                    </div>
+                                                    <div className="bg-emerald-50 border border-emerald-200/80 rounded-lg px-2 py-1.5">
+                                                        <span className="text-[9px] font-black uppercase text-emerald-700 block">3. Final Ret. (10%)</span>
+                                                        <span className="font-black text-xs text-slate-900 tabular-nums">${formatUSD(retainAmt, true)}</span>
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
-                            </div>
-                        )}
+                            );
+                        })()}
 
                         {/* Proposal Notice Banner - Fencing */}
                         {docType === 'proposal' && selectedDivision === 'fencing' && (

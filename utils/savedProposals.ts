@@ -45,6 +45,8 @@ export interface SavedProposalFull extends SavedProposalSummary {
     otherWorkDescription: string;
     showProjectSummary: boolean;
     manualMode: boolean;
+    downPaymentEnabled?: boolean;
+    downPaymentPercent?: number;
     attachedPhotos: SavedProposalPhoto[];
 }
 
