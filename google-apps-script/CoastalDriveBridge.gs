@@ -1,28 +1,37 @@
 /**
  * ============================================================================
- * COASTAL VA — GOOGLE DRIVE DIRECT BRIDGE v2 (2-Way Sync: Upload + Read Files)
+ * COASTAL VA — GOOGLE DRIVE DIRECT BRIDGE v3 (Large Videos + Heavy Photos)
  * ============================================================================
  * Reemplaza 100% a Make.com — Gratis ($0/mes), sin límites de operaciones,
- * y sin pedir inicio de sesión de Google en los iPads de tu equipo.
+ * sin límite de 50 MB para videos/fotos pesadas, y sin login de Google en iPads.
  *
  * Funciones soportadas:
- *  - PING         : Prueba conexión y devuelve la carpeta raíz
- *  - CREATE_LEAD  : Crea carpeta del proyecto + subcarpetas + sube fotos iniciales
- *  - UPLOAD_FILES : Sube fotos/PDFs nuevos al proyecto (sin duplicar carpetas)
- *  - LIST_FILES   : Busca la carpeta existente en Drive y trae TODAS las fotos y PDFs a la app
- *  - DELETE_FILE  : Mueve un archivo a la papelera de Drive
+ *  - PING                  : Prueba conexión, versión y carpeta raíz
+ *  - INIT_RESUMABLE_UPLOAD : Crea sesión de subida directa a Google Drive (soporta 50 MB – 5 TB!)
+ *  - UPLOAD_CHUNK          : Respaldo automático por bloques si el navegador bloquea CORS
+ *  - FINALIZE_UPLOAD       : Activa permisos de vista previa y devuelve enlaces de Drive/Video
+ *  - CREATE_LEAD           : Crea carpeta del proyecto + subcarpetas + sube fotos iniciales
+ *  - UPLOAD_FILES          : Sube fotos/PDFs ligeros al proyecto (sin duplicar carpetas)
+ *  - LIST_FILES            : Trae TODAS las fotos, videos y PDFs existentes de Drive a la app
+ *  - LIST_ALL_FOLDERS      : Lista rápida de carpetas de proyectos en Drive
+ *  - DELETE_FILE           : Mueve un archivo a la papelera de Drive
+ *
+ * REQUISITO EN APPS SCRIPT (1 clic):
+ *  En el menú izquierdo del editor: Services (+) -> Drive API -> Add
  * ============================================================================
  */
 
 var ROOT_FOLDER_ID = '14Jit1twwQItuKfXmKmm7bOvQU8zAix9p';
 var DEFAULT_ROOT_FOLDER_NAME = 'Coastal VA Projects';
 var DEFAULT_SUBFOLDERS = ['Photos & Videos', 'proposal', 'Contract & CO', 'Invoices'];
+var BRIDGE_VERSION = '3.0';
 
 function doGet() {
   return jsonResponse({
     ok: true,
-    version: '2.0',
-    service: 'Coastal VA Google Drive Bridge (2-Way)',
+    version: BRIDGE_VERSION,
+    supportsResumableUpload: true,
+    service: 'Coastal VA Google Drive Bridge v3 (Direct Large Videos & Heavy Photos)',
     folderId: ROOT_FOLDER_ID
   });
 }
@@ -37,7 +46,8 @@ function doPost(e) {
       var root = getRootFolder_();
       return jsonResponse({
         ok: true,
-        version: '2.0',
+        version: BRIDGE_VERSION,
+        supportsResumableUpload: true,
         action: 'PING',
         rootFolderId: root.getId(),
         rootFolderName: root.getName(),
@@ -50,7 +60,179 @@ function doPost(e) {
       if (payload.driveFileId) {
         try { DriveApp.getFileById(payload.driveFileId).setTrashed(true); deleted = true; } catch (err) {}
       }
-      return jsonResponse({ ok: true, action: 'DELETE_FILE', deleted: deleted });
+      return jsonResponse({ ok: true, version: BRIDGE_VERSION, action: 'DELETE_FILE', deleted: deleted });
+    }
+
+    // ── INIT_RESUMABLE_UPLOAD: Starts a direct-to-Google-Drive resumable upload session (up to 5 TB!) ──
+    if (action === 'INIT_RESUMABLE_UPLOAD') {
+      var resRoot = getRootFolder_();
+      var resFolderName = sanitizeName_(payload.folderName || payload.address || payload.customerName || payload.projectId || 'Project');
+      var resProjectFolder = findExistingProjectFolder_(resRoot, payload) || resRoot.createFolder(resFolderName);
+
+      var resSubMap = {};
+      for (var s = 0; s < DEFAULT_SUBFOLDERS.length; s++) {
+        resSubMap[DEFAULT_SUBFOLDERS[s]] = findOrCreateSubfolder_(resProjectFolder, DEFAULT_SUBFOLDERS[s]);
+      }
+
+      var targetSubName = payload.folder || 'Photos & Videos';
+      var targetSubFolder = resSubMap[targetSubName] || findOrCreateSubfolder_(resProjectFolder, targetSubName);
+
+      var safeUploadName = sanitizeName_(payload.fileName || ('media_' + Date.now()));
+      var uploadMime = String(payload.mimeType || 'application/octet-stream');
+      var uploadSize = Number(payload.fileSize || 0);
+
+      var initHeaders = {
+        Authorization: 'Bearer ' + ScriptApp.getOAuthToken(),
+        'X-Upload-Content-Type': uploadMime
+      };
+      if (uploadSize > 0) {
+        initHeaders['X-Upload-Content-Length'] = String(uploadSize);
+      }
+      if (payload.origin && /^https?:\/\//i.test(String(payload.origin))) {
+        initHeaders['Origin'] = String(payload.origin).trim();
+      }
+
+      var initResp = UrlFetchApp.fetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true',
+        {
+          method: 'post',
+          contentType: 'application/json; charset=UTF-8',
+          headers: initHeaders,
+          payload: JSON.stringify({
+            name: safeUploadName,
+            parents: [targetSubFolder.getId()]
+          }),
+          muteHttpExceptions: true
+        }
+      );
+
+      var initCode = initResp.getResponseCode();
+      var initRespHeaders = initResp.getAllHeaders ? initResp.getAllHeaders() : initResp.getHeaders();
+      var uploadUrl = getHeaderCaseInsensitive_(initRespHeaders, 'location');
+
+      if (initCode >= 200 && initCode < 300 && uploadUrl) {
+        return jsonResponse({
+          ok: true,
+          version: BRIDGE_VERSION,
+          action: 'INIT_RESUMABLE_UPLOAD',
+          uploadUrl: uploadUrl,
+          driveFolderId: resProjectFolder.getId(),
+          driveFolderUrl: resProjectFolder.getUrl(),
+          folderName: resProjectFolder.getName(),
+          targetFolderId: targetSubFolder.getId(),
+          fileName: safeUploadName
+        });
+      }
+
+      var errBody = initResp.getContentText() || ('HTTP ' + initCode);
+      var apiDisabled = /accessNotConfigured|has not been used|not enabled|Drive API/i.test(errBody);
+      return jsonResponse({
+        ok: false,
+        version: BRIDGE_VERSION,
+        action: 'INIT_RESUMABLE_UPLOAD',
+        driveApiDisabled: apiDisabled,
+        error: apiDisabled
+          ? 'Activa "Drive API" en Google Apps Script: panel izquierdo Services (+) -> Drive API -> Add, luego vuelve a hacer Deploy (New version).'
+          : ('No se pudo iniciar la subida directa a Drive (HTTP ' + initCode + '): ' + errBody.slice(0, 220))
+      });
+    }
+
+    // ── UPLOAD_CHUNK: Automatic chunk relay fallback if browser CORS blocks direct PUT to googleapis.com ──
+    if (action === 'UPLOAD_CHUNK') {
+      var chunkUrl = String(payload.uploadUrl || '');
+      if (chunkUrl.indexOf('https://www.googleapis.com/upload/drive/v3/files') !== 0) {
+        return jsonResponse({ ok: false, action: 'UPLOAD_CHUNK', error: 'Invalid resumable upload URL.' });
+      }
+      var chunkBytes = Utilities.base64Decode(String(payload.chunkBase64 || ''));
+      var startByte = Number(payload.startByte || 0);
+      var endByte = Number(payload.endByte || 0);
+      var totalSize = Number(payload.totalSize || chunkBytes.length);
+
+      var chunkResp = UrlFetchApp.fetch(chunkUrl, {
+        method: 'put',
+        contentType: String(payload.mimeType || 'application/octet-stream'),
+        headers: {
+          'Content-Range': 'bytes ' + startByte + '-' + endByte + '/' + totalSize
+        },
+        payload: chunkBytes,
+        muteHttpExceptions: true
+      });
+
+      var chunkCode = chunkResp.getResponseCode();
+      if (chunkCode === 200 || chunkCode === 201) {
+        var doneObj = {};
+        try { doneObj = JSON.parse(chunkResp.getContentText() || '{}'); } catch (pe) {}
+        return jsonResponse({
+          ok: true,
+          version: BRIDGE_VERSION,
+          action: 'UPLOAD_CHUNK',
+          status: chunkCode,
+          complete: true,
+          driveFileId: doneObj.id || ''
+        });
+      }
+      if (chunkCode === 308) {
+        var chunkRespHeaders = chunkResp.getAllHeaders ? chunkResp.getAllHeaders() : chunkResp.getHeaders();
+        return jsonResponse({
+          ok: true,
+          version: BRIDGE_VERSION,
+          action: 'UPLOAD_CHUNK',
+          status: 308,
+          complete: false,
+          range: getHeaderCaseInsensitive_(chunkRespHeaders, 'range') || ''
+        });
+      }
+      return jsonResponse({
+        ok: false,
+        version: BRIDGE_VERSION,
+        action: 'UPLOAD_CHUNK',
+        status: chunkCode,
+        error: 'Chunk upload HTTP ' + chunkCode + ': ' + (chunkResp.getContentText() || '').slice(0, 200)
+      });
+    }
+
+    // ── FINALIZE_UPLOAD: Makes uploaded Drive file viewable in-app without Google login & returns links ──
+    if (action === 'FINALIZE_UPLOAD') {
+      var finId = String(payload.driveFileId || '').trim();
+      if (!finId) {
+        return jsonResponse({ ok: false, action: 'FINALIZE_UPLOAD', error: 'Missing driveFileId.' });
+      }
+      var finFile = DriveApp.getFileById(finId);
+      try {
+        var curAccess = finFile.getSharingAccess();
+        if (curAccess !== DriveApp.Access.ANYONE_WITH_LINK && curAccess !== DriveApp.Access.ANYONE) {
+          finFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+        }
+      } catch (shareErr) {}
+
+      var finMime = finFile.getMimeType() || String(payload.mimeType || '');
+      var finName = finFile.getName();
+      var finIsImg = isImageNameOrMime_(finName, finMime);
+      var finIsVid = isVideoNameOrMime_(finName, finMime);
+      var finSizeBytes = finFile.getSize() || Number(payload.fileSize || 0);
+      var finUpdated = finFile.getLastUpdated ? finFile.getLastUpdated() : new Date();
+      var finDateStr = Utilities.formatDate(finUpdated, Session.getScriptTimeZone() || 'UTC', 'yyyy-MM-dd');
+
+      return jsonResponse({
+        ok: true,
+        version: BRIDGE_VERSION,
+        action: 'FINALIZE_UPLOAD',
+        driveFileId: finId,
+        name: finName,
+        mimeType: finMime,
+        sizeBytes: finSizeBytes,
+        size: formatBytes_(finSizeBytes),
+        date: finDateStr,
+        url: finIsImg
+          ? ('https://drive.google.com/thumbnail?id=' + finId + '&sz=w1600')
+          : (finIsVid ? ('https://drive.google.com/file/d/' + finId + '/preview') : finFile.getUrl()),
+        thumbnailUrl: (finIsImg || finIsVid)
+          ? ('https://drive.google.com/thumbnail?id=' + finId + '&sz=' + (finIsImg ? 'w1600' : 'w800'))
+          : '',
+        previewUrl: 'https://drive.google.com/file/d/' + finId + '/preview',
+        driveFileUrl: finFile.getUrl(),
+        downloadUrl: 'https://drive.google.com/uc?export=download&id=' + finId
+      });
     }
 
     // ── LIST_ALL_FOLDERS: Fast 1-call index of all existing project folders in Drive ──
@@ -69,7 +251,7 @@ function doPost(e) {
       }
       return jsonResponse({
         ok: true,
-        version: '2.1',
+        version: BRIDGE_VERSION,
         action: 'LIST_ALL_FOLDERS',
         rootFolderName: rootIndex.getName(),
         folderCount: folderList.length,
@@ -77,13 +259,14 @@ function doPost(e) {
       });
     }
 
-    // ── LIST_FILES: Pull existing files & photos from Google Drive into the App ──
+    // ── LIST_FILES: Pull existing files, photos & videos from Google Drive into the App ──
     if (action === 'LIST_FILES') {
       var rootForList = getRootFolder_();
       var foundFolder = findExistingProjectFolder_(rootForList, payload);
       if (!foundFolder) {
         return jsonResponse({
           ok: true,
+          version: BRIDGE_VERSION,
           action: 'LIST_FILES',
           found: false,
           files: [],
@@ -92,10 +275,11 @@ function doPost(e) {
       }
 
       var collected = [];
-      collectFolderFilesRecursive_(foundFolder, '', 0, collected, 150);
+      collectFolderFilesRecursive_(foundFolder, '', 0, collected, 200);
 
       return jsonResponse({
         ok: true,
+        version: BRIDGE_VERSION,
         action: 'LIST_FILES',
         found: true,
         driveFolderId: foundFolder.getId(),
@@ -130,7 +314,7 @@ function doPost(e) {
           var safeFile = sanitizeName_(item.name || ('photo_' + (p + 1) + '.jpg'));
           blob.setName(safeFile);
           var created = targetFolder.createFile(blob);
-          try { created.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (shareErr) {}
+          try { created.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (shareErr2) {}
           uploadedFiles.push({
             id: item.id || '',
             name: safeFile,
@@ -144,6 +328,7 @@ function doPost(e) {
 
     return jsonResponse({
       ok: true,
+      version: BRIDGE_VERSION,
       action: action,
       driveFolderId: projectFolder.getId(),
       driveFolderUrl: projectFolder.getUrl(),
@@ -152,8 +337,30 @@ function doPost(e) {
       uploadedFiles: uploadedFiles
     });
   } catch (err) {
-    return jsonResponse({ ok: false, error: String(err && err.message ? err.message : err) });
+    return jsonResponse({ ok: false, version: BRIDGE_VERSION, error: String(err && err.message ? err.message : err) });
   }
+}
+
+function getHeaderCaseInsensitive_(headersObj, targetName) {
+  if (!headersObj) return '';
+  var lower = String(targetName || '').toLowerCase();
+  for (var k in headersObj) {
+    if (Object.prototype.hasOwnProperty.call(headersObj, k) && String(k).toLowerCase() === lower) {
+      var val = headersObj[k];
+      return Array.isArray(val) ? String(val[0] || '') : String(val || '');
+    }
+  }
+  return '';
+}
+
+function isImageNameOrMime_(fileName, mime) {
+  var m = String(mime || '').toLowerCase();
+  return m.indexOf('image/') === 0 || /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif|tiff?|dng|cr2|nef|arw)$/i.test(String(fileName || ''));
+}
+
+function isVideoNameOrMime_(fileName, mime) {
+  var m = String(mime || '').toLowerCase();
+  return m.indexOf('video/') === 0 || /\.(mp4|mov|m4v|webm|avi|mkv|3gp|3g2|wmv|flv|mpeg|mpg|mts|m2ts|ogv)$/i.test(String(fileName || ''));
 }
 
 function getRootFolder_() {
@@ -203,7 +410,6 @@ function findExistingProjectFolder_(rootFolder, payload) {
   var normClient = normalizeMatch_(payload && payload.customerName);
   var normProjectId = normalizeMatch_(payload && payload.projectId);
 
-  // Extract street number + first street word (e.g. "12548 ward")
   var streetTokens = normStreet ? normStreet.split(' ').filter(function (t) { return t.length > 0; }) : [];
   var streetKey = streetTokens.length >= 2 ? (streetTokens[0] + ' ' + streetTokens[1]) : normStreet;
 
@@ -243,14 +449,13 @@ function collectFolderFilesRecursive_(folder, subPath, depth, outList, maxFiles)
     if (file.isTrashed()) continue;
 
     var mime = file.getMimeType() || '';
-    // Skip Google Workspace shortcuts
     if (mime === 'application/vnd.google-apps.shortcut') continue;
 
     var fileId = file.getId();
     var fileName = file.getName();
-    var isImg = mime.indexOf('image/') === 0 || /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(fileName);
+    var isImg = isImageNameOrMime_(fileName, mime);
+    var isVid = isVideoNameOrMime_(fileName, mime);
 
-    // Ensure viewable link so iPad/browser can render crisp image thumbnails without Google login!
     try {
       var access = file.getSharingAccess();
       if (access !== DriveApp.Access.ANYONE_WITH_LINK && access !== DriveApp.Access.ANYONE) {
@@ -258,7 +463,7 @@ function collectFolderFilesRecursive_(folder, subPath, depth, outList, maxFiles)
       }
     } catch (shareErr) {}
 
-    var appFolder = mapSubfolderToAppFolder_(subPath, fileName, mime, isImg);
+    var appFolder = mapSubfolderToAppFolder_(subPath, fileName, mime, isImg, isVid);
     var sizeBytes = file.getSize() || 0;
     var updated = file.getLastUpdated ? file.getLastUpdated() : new Date();
     var dateStr = Utilities.formatDate(updated, Session.getScriptTimeZone() || 'UTC', 'yyyy-MM-dd');
@@ -273,7 +478,13 @@ function collectFolderFilesRecursive_(folder, subPath, depth, outList, maxFiles)
       sizeBytes: sizeBytes,
       size: formatBytes_(sizeBytes),
       date: dateStr,
-      url: isImg ? ('https://drive.google.com/thumbnail?id=' + fileId + '&sz=w1600') : file.getUrl(),
+      url: isImg
+        ? ('https://drive.google.com/thumbnail?id=' + fileId + '&sz=w1600')
+        : (isVid ? ('https://drive.google.com/file/d/' + fileId + '/preview') : file.getUrl()),
+      thumbnailUrl: (isImg || isVid)
+        ? ('https://drive.google.com/thumbnail?id=' + fileId + '&sz=' + (isImg ? 'w1600' : 'w800'))
+        : '',
+      previewUrl: 'https://drive.google.com/file/d/' + fileId + '/preview',
       driveFileUrl: file.getUrl(),
       downloadUrl: 'https://drive.google.com/uc?export=download&id=' + fileId,
       syncedToDrive: true
@@ -289,7 +500,7 @@ function collectFolderFilesRecursive_(folder, subPath, depth, outList, maxFiles)
   }
 }
 
-function mapSubfolderToAppFolder_(subPath, fileName, mime, isImg) {
+function mapSubfolderToAppFolder_(subPath, fileName, mime, isImg, isVid) {
   var sp = String(subPath || '').toLowerCase();
   var fn = String(fileName || '').toLowerCase();
 
@@ -298,7 +509,7 @@ function mapSubfolderToAppFolder_(subPath, fileName, mime, isImg) {
   if (sp.indexOf('proposal') !== -1 || sp.indexOf('quote') !== -1 || sp.indexOf('estimate') !== -1) return 'proposal';
   if (sp.indexOf('photo') !== -1 || sp.indexOf('video') !== -1 || sp.indexOf('pic') !== -1 || sp.indexOf('media') !== -1 || sp.indexOf('site') !== -1) return 'Photos & Videos';
 
-  if (isImg || (mime && mime.indexOf('video/') === 0)) return 'Photos & Videos';
+  if (isImg || isVid || (mime && mime.indexOf('video/') === 0)) return 'Photos & Videos';
   if (fn.indexOf('invoice') !== -1 || fn.indexOf('cva-1') !== -1) return 'Invoices';
   if (fn.indexOf('contract') !== -1 || fn.indexOf('change order') !== -1) return 'Contract & CO';
   return 'proposal';
@@ -307,6 +518,7 @@ function mapSubfolderToAppFolder_(subPath, fileName, mime, isImg) {
 function formatBytes_(bytes) {
   if (!bytes || bytes <= 0) return 'Drive File';
   if (bytes < 1024 * 1024) return Math.max(1, Math.round(bytes / 1024)) + ' KB';
+  if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
   return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
 }
 

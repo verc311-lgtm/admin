@@ -6,7 +6,7 @@ import {
     DollarSign, Clock, MapPin, Phone, Mail, Award, ArrowRight,
     Upload, Download, FileUp, PlusCircle, CheckCircle2, AlertCircle,
     UserCheck, ChevronLeft, ChevronRight, Check, Eye, X, Printer, Briefcase, Loader2, Filter,
-    PenTool, ShieldCheck, Camera, Image as ImageIcon, ExternalLink, Link2
+    PenTool, ShieldCheck, Camera, Image as ImageIcon, ExternalLink, Link2, Video, Play
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -17,10 +17,12 @@ import { buildProposalDraftFromFenceSketch, loadLiveFenceRates, FenceRates } fro
 import {
     ProjectFileFolder,
     ProjectFileItem,
-    uploadProjectFile,
     uploadDataUrlToStorage,
     deleteProjectFileFromStorage,
     isImageFileItem,
+    isVideoFileItem,
+    isVideoFile,
+    formatFileSize,
     getCachedPhotosWebhookUrl,
     loadPhotosWebhookUrlFromCloud,
     savePhotosWebhookUrlToCloud
@@ -36,6 +38,7 @@ import {
     matchProjectToDriveFolder,
     applyDriveSyncResults,
     mergeDriveListedFiles,
+    uploadProjectMediaSmart,
     GOOGLE_APPS_SCRIPT_SOURCE
 } from '../utils/googleDriveBridge';
 
@@ -456,16 +459,20 @@ const Schedule: React.FC<ScheduleProps> = ({
         });
     }, []);
 
-    // Lead Modal Photos (Camera + Gallery capture right when creating a lead!)
-    const [newLeadPhotos, setNewLeadPhotos] = useState<{ id: string; file: File; previewUrl: string; name: string }[]>([]);
+    // Lead Modal Photos & Videos (Camera + Video + Gallery capture right when creating a lead!)
+    const [newLeadPhotos, setNewLeadPhotos] = useState<{ id: string; file: File; previewUrl: string; name: string; isVideo: boolean; sizeLabel: string }[]>([]);
     const [leadUploadStatus, setLeadUploadStatus] = useState<string>('');
+    const [leadUploadPercent, setLeadUploadPercent] = useState<number>(0);
     const leadCameraInputRef = useRef<HTMLInputElement>(null);
+    const leadVideoInputRef = useRef<HTMLInputElement>(null);
     const leadGalleryInputRef = useRef<HTMLInputElement>(null);
 
-    // Project Detail Photo Gallery & Upload States
+    // Project Detail Photo & Video Gallery & Upload States
     const cameraInputRef = useRef<HTMLInputElement>(null);
+    const videoCameraInputRef = useRef<HTMLInputElement>(null);
     const [isUploadingFiles, setIsUploadingFiles] = useState(false);
     const [uploadProgressText, setUploadProgressText] = useState('');
+    const [uploadProgressPercent, setUploadProgressPercent] = useState<number>(0);
     const [isSyncingDrive, setIsSyncingDrive] = useState(false);
     const [driveSyncBanner, setDriveSyncBanner] = useState<string>('');
     const [isBulkSyncingDrive, setIsBulkSyncingDrive] = useState(false);
@@ -477,7 +484,7 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [editingDriveLink, setEditingDriveLink] = useState(false);
     const [driveLinkInput, setDriveLinkInput] = useState('');
 
-    // Keyboard navigation for Fullscreen Photo Lightbox
+    // Keyboard navigation for Fullscreen Photo/Video Lightbox
     useEffect(() => {
         if (!lightboxState) return;
         const onKey = (e: KeyboardEvent) => {
@@ -494,12 +501,17 @@ const Schedule: React.FC<ScheduleProps> = ({
 
     const handleAddLeadPhotos = (fileList: FileList | null) => {
         if (!fileList || fileList.length === 0) return;
-        const added = Array.from(fileList).map((file) => ({
-            id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            file,
-            previewUrl: URL.createObjectURL(file),
-            name: file.name || `site_photo_${Date.now()}.jpg`
-        }));
+        const added = Array.from(fileList).map((file) => {
+            const vid = isVideoFile(file);
+            return {
+                id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                file,
+                previewUrl: URL.createObjectURL(file),
+                name: file.name || (vid ? `site_video_${Date.now()}.mp4` : `site_photo_${Date.now()}.jpg`),
+                isVideo: vid,
+                sizeLabel: formatFileSize(file.size)
+            };
+        });
         setNewLeadPhotos(prev => [...prev, ...added]);
     };
 
@@ -756,26 +768,54 @@ const Schedule: React.FC<ScheduleProps> = ({
 
             const nextId = getNextProjectID();
 
-            // Upload Lead Site Photos (and Fencing Sketch preview if present) to Supabase Storage CDN
+            // Upload Lead Site Photos & Videos (Heavy Photos & Videos go DIRECT to Google Drive via Resumable Upload!)
             const uploadedLeadFiles: ProjectFileItem[] = [];
+            let createdDriveFolderId = '';
+            let createdDriveFolderUrl = '';
+            const uploadWarnings: string[] = [];
+            const failedUploads: string[] = [];
+
             if (newLeadPhotos.length > 0) {
-                setLeadUploadStatus(`Uploading ${newLeadPhotos.length} photo(s)...`);
-                const uploadResults = await Promise.allSettled(
-                    newLeadPhotos.map((item) => uploadProjectFile(nextId, 'Photos & Videos', item.file))
-                );
-                uploadResults.forEach((res) => {
-                    if (res.status === 'fulfilled' && res.value) {
-                        uploadedLeadFiles.push({
-                            ...res.value,
-                            syncedToDrive: Boolean(zapierWebhookUrl)
-                        });
-                    } else if (res.status === 'rejected') {
-                        console.error('Lead photo upload failed:', res.reason);
+                for (let i = 0; i < newLeadPhotos.length; i++) {
+                    const media = newLeadPhotos[i];
+                    const basePct = Math.round((i / newLeadPhotos.length) * 100);
+                    setLeadUploadPercent(basePct);
+                    setLeadUploadStatus(`Subiendo ${i + 1}/${newLeadPhotos.length}: ${media.name} (${media.sizeLabel})...`);
+                    try {
+                        const result = await uploadProjectMediaSmart(
+                            media.file,
+                            {
+                                projectId: nextId,
+                                folder: 'Photos & Videos',
+                                folderName: newLeadForm.address || newLeadForm.customerName,
+                                address: newLeadForm.address || 'No Address',
+                                customerName: newLeadForm.customerName,
+                                driveFolderId: createdDriveFolderId || undefined,
+                                driveEndpoint: zapierWebhookUrl
+                            },
+                            (prog) => {
+                                const overall = Math.round(((i + prog.percent / 100) / newLeadPhotos.length) * 100);
+                                setLeadUploadPercent(overall);
+                                const dest = prog.mode === 'direct' || prog.mode === 'relay' ? 'Google Drive' : 'Nube';
+                                setLeadUploadStatus(
+                                    `Subiendo ${i + 1}/${newLeadPhotos.length} a ${dest} (${prog.percent}% • ${formatFileSize(prog.loadedBytes)} / ${formatFileSize(prog.totalBytes)})`
+                                );
+                            }
+                        );
+                        if (result.driveFolderId) createdDriveFolderId = result.driveFolderId;
+                        if (result.driveFolderUrl) createdDriveFolderUrl = result.driveFolderUrl;
+                        if (result.warning && !uploadWarnings.includes(result.warning)) {
+                            uploadWarnings.push(result.warning);
+                        }
+                        uploadedLeadFiles.push(result.item);
+                    } catch (mediaErr: any) {
+                        console.error('Lead media upload failed:', mediaErr);
+                        failedUploads.push(`${media.name}: ${mediaErr?.message || 'Error al subir'}`);
                     }
-                });
+                }
             }
 
-            // If Fencing CAD Sketch exists, also upload its PNG to Supabase Storage so Make.com can place it in Google Drive!
+            // If Fencing CAD Sketch exists, also upload its PNG to Supabase Storage so Drive Bridge can place it in Google Drive!
             let uploadedSketchFile: ProjectFileItem | null = null;
             if (isFencingMode && newLeadSketch?.image) {
                 setLeadUploadStatus('Uploading Fencing Sketch...');
@@ -788,11 +828,12 @@ const Schedule: React.FC<ScheduleProps> = ({
                 if (uploadedSketchFile) {
                     uploadedLeadFiles.push({
                         ...uploadedSketchFile,
-                        syncedToDrive: Boolean(zapierWebhookUrl)
+                        syncedToDrive: false
                     });
                 }
             }
 
+            setLeadUploadPercent(100);
             setLeadUploadStatus('Saving lead...');
 
             const initialPMData: ProjectPMData = {
@@ -805,6 +846,8 @@ const Schedule: React.FC<ScheduleProps> = ({
                 assignedEmployee: newLeadForm.assignedEmployee,
                 notes: newLeadForm.notes,
                 division: isFencingMode ? 'fencing' : 'marine',
+                ...(createdDriveFolderId ? { driveFolderId: createdDriveFolderId } : {}),
+                ...(createdDriveFolderUrl ? { driveFolderUrl: createdDriveFolderUrl } : {}),
                 ...(isFencingMode && newLeadSketch ? {
                     fenceSketch: newLeadSketch.data,
                     fenceSketchImage: uploadedSketchFile?.url || newLeadSketch.image,
@@ -831,7 +874,7 @@ const Schedule: React.FC<ScheduleProps> = ({
             const sketchLogNote = (isFencingMode && newLeadSketch)
                 ? ` with Fencing Sketch (Build ${(newLeadSketch.data.summary.newBuildLF ?? 0) + (newLeadSketch.data.summary.demoAndBuildLF ?? 0) || newLeadSketch.data.summary.totalLF} LF, Demo ${newLeadSketch.data.summary.totalDemoLF || 0} LF, ${newLeadSketch.data.summary.singleGates + newLeadSketch.data.summary.doubleGates} gate(s))`
                 : '';
-            const photoLogNote = uploadedLeadFiles.length > 0 ? ` + ${uploadedLeadFiles.length} site photo(s)` : '';
+            const photoLogNote = uploadedLeadFiles.length > 0 ? ` + ${uploadedLeadFiles.length} site media file(s)` : '';
             const loggedPM = logActivity(initialPMData, `Lead created with ID ${nextId} assigned to ${newLeadForm.assignedEmployee || 'Unassigned'}${sketchLogNote}${photoLogNote}`);
             
             const dbProject = {
@@ -853,13 +896,16 @@ const Schedule: React.FC<ScheduleProps> = ({
             if (onCreatePMProject) {
                 const savedId = (await onCreatePMProject(dbProject)) || nextId;
 
-                // Trigger Direct Google Apps Script Bridge (or legacy Make/Zapier webhook) ONLY ONCE on lead creation
-                if (zapierWebhookUrl && !sentLeadWebhooksRef.current.has(savedId)) {
+                // Trigger Direct Google Apps Script Bridge (or legacy Make/Zapier webhook) ONLY for unsynced lightweight files or folder creation
+                const pendingDriveFiles = uploadedLeadFiles.filter(f => !f.syncedToDrive && f.url && f.url !== '#');
+                if (zapierWebhookUrl && !sentLeadWebhooksRef.current.has(savedId) && (pendingDriveFiles.length > 0 || !createdDriveFolderId)) {
                     sentLeadWebhooksRef.current.add(savedId);
                     const payload = {
                         action: 'CREATE_LEAD',
                         event: 'lead_created',
                         folderName: newLeadForm.address || newLeadForm.customerName,
+                        driveFolderId: createdDriveFolderId || '',
+                        driveFolderUrl: createdDriveFolderUrl || '',
                         projectId: savedId,
                         customerName: newLeadForm.customerName,
                         address: newLeadForm.address || 'No Address',
@@ -872,8 +918,8 @@ const Schedule: React.FC<ScheduleProps> = ({
                         amount: 0,
                         assignedEmployee: newLeadForm.assignedEmployee || 'Unassigned',
                         notes: newLeadForm.notes,
-                        photoCount: uploadedLeadFiles.length,
-                        photos: uploadedLeadFiles.map((f, idx) => ({
+                        photoCount: pendingDriveFiles.length,
+                        photos: pendingDriveFiles.map((f, idx) => ({
                             id: f.id,
                             index: idx + 1,
                             name: f.name,
@@ -882,14 +928,14 @@ const Schedule: React.FC<ScheduleProps> = ({
                             size: f.size,
                             mimeType: f.mimeType || 'image/jpeg'
                         })),
-                        photoUrls: uploadedLeadFiles.map(f => f.url),
+                        photoUrls: pendingDriveFiles.map(f => f.url),
                         triggeredAt: new Date().toISOString()
                     };
 
                     callDriveBridge(zapierWebhookUrl, payload)
                         .then(async (bridgeResp) => {
                             if (bridgeResp.ok && onUpdateProjectPM && (bridgeResp.driveFolderUrl || bridgeResp.driveFolderId || (bridgeResp.uploadedFiles && bridgeResp.uploadedFiles.length > 0))) {
-                                const updatedFiles = applyDriveSyncResults(loggedPM.files || [], uploadedLeadFiles, bridgeResp);
+                                const updatedFiles = applyDriveSyncResults(loggedPM.files || [], pendingDriveFiles, bridgeResp);
                                 const updatedPM: ProjectPMData = {
                                     ...loggedPM,
                                     driveFolderId: bridgeResp.driveFolderId || loggedPM.driveFolderId,
@@ -897,10 +943,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                                     files: updatedFiles
                                 };
                                 await onUpdateProjectPM(savedId, 'NEW LEAD', JSON.stringify(updatedPM));
-                                console.log('Google Drive folder & photos synced:', bridgeResp.driveFolderUrl);
+                                console.log('Google Drive folder & media synced:', bridgeResp.driveFolderUrl);
                             }
                         })
                         .catch(err => console.error('Google Drive Bridge error:', err));
+                }
+
+                // Notify clearly if any heavy file failed or needs Apps Script v3 upgrade
+                if (failedUploads.length > 0) {
+                    alert(`El Lead se creó, pero ${failedUploads.length} archivo(s) no se pudieron subir:\n\n${failedUploads.join('\n')}`);
+                } else if (uploadWarnings.length > 0) {
+                    alert(`Lead creado y archivos guardados.\n\nNota: ${uploadWarnings[0]}`);
                 }
 
                 // Only clear modal, photos & sketch draft AFTER confirmed save in Supabase!
@@ -918,9 +971,11 @@ const Schedule: React.FC<ScheduleProps> = ({
             }
         } catch (err: any) {
             console.error('Error creating lead (form & sketch preserved):', err);
+            alert(`Error al crear Lead: ${err?.message || 'Intenta nuevamente.'}`);
             // Keep modal open and preserve the user's sketch so nothing is lost!
         } finally {
             setLeadUploadStatus('');
+            setLeadUploadPercent(0);
             setIsCreatingLead(false);
             creatingLeadLockRef.current = false;
         }
@@ -1775,10 +1830,12 @@ const Schedule: React.FC<ScheduleProps> = ({
         alert(`Invoice ${invoiceForm.number} generated!`);
     };
 
-    // Real Cloud Photo & File Uploader (Supabase Storage CDN + optional Make.com Google Drive Sync)
-    const triggerFileMockUpload = (folderName: ProjectFileFolder, useCamera = false) => {
+    // Real Cloud Photo, Video & Heavy File Uploader (Direct Google Drive Resumable Upload + Supabase Cloud Gallery)
+    const triggerFileMockUpload = (folderName: ProjectFileFolder, captureMode: boolean | 'photo' | 'video' = false) => {
         setUploadTargetFolder(folderName);
-        if (useCamera && cameraInputRef.current) {
+        if (captureMode === 'video' && videoCameraInputRef.current) {
+            videoCameraInputRef.current.click();
+        } else if ((captureMode === true || captureMode === 'photo') && cameraInputRef.current) {
             cameraInputRef.current.click();
         } else if (fileInputRef.current) {
             fileInputRef.current.click();
@@ -1787,74 +1844,124 @@ const Schedule: React.FC<ScheduleProps> = ({
 
     const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
         const selectedFiles = e.target.files ? Array.from(e.target.files) : [];
-        e.target.value = ''; // Always allow re-picking or taking another photo immediately
+        e.target.value = ''; // Always allow re-picking or taking another photo/video immediately
         const targetFolder: ProjectFileFolder = uploadTargetFolder || 'Photos & Videos';
         if (selectedFiles.length === 0 || !selectedProject) return;
 
         setIsUploadingFiles(true);
-        setUploadProgressText(`Uploading ${selectedFiles.length} file(s)...`);
+        setUploadProgressPercent(0);
+        setUploadProgressText(`Preparando ${selectedFiles.length} archivo(s)...`);
 
         try {
             const directDriveEndpoint = isGoogleAppsScriptUrl(zapierWebhookUrl)
                 ? zapierWebhookUrl
                 : (photosWebhookUrl || '');
 
+            let pm = getPMData(selectedProject);
+            let currentDriveFolderId = pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl) || '';
+            let currentDriveFolderUrl = pm.driveFolderUrl || '';
+
             const uploadedItems: ProjectFileItem[] = [];
+            const uploadWarnings: string[] = [];
+            const failedNames: string[] = [];
+
             for (let i = 0; i < selectedFiles.length; i++) {
-                setUploadProgressText(`Uploading ${i + 1} / ${selectedFiles.length}...`);
-                const uploaded = await uploadProjectFile(selectedProject.id, targetFolder, selectedFiles[i]);
-                uploadedItems.push({
-                    ...uploaded,
-                    syncedToDrive: false
-                });
+                const file = selectedFiles[i];
+                const basePct = Math.round((i / selectedFiles.length) * 100);
+                setUploadProgressPercent(basePct);
+                setUploadProgressText(`Subiendo ${i + 1}/${selectedFiles.length}: ${file.name} (${formatFileSize(file.size)})...`);
+
+                try {
+                    const result = await uploadProjectMediaSmart(
+                        file,
+                        {
+                            projectId: selectedProject.id,
+                            folder: targetFolder,
+                            folderName: pm.address || selectedProject.client,
+                            address: pm.address || selectedProject.name,
+                            customerName: selectedProject.client,
+                            driveFolderId: currentDriveFolderId || undefined,
+                            driveEndpoint: directDriveEndpoint
+                        },
+                        (prog) => {
+                            const overall = Math.round(((i + prog.percent / 100) / selectedFiles.length) * 100);
+                            setUploadProgressPercent(overall);
+                            const dest = prog.mode === 'direct' || prog.mode === 'relay' ? 'Google Drive' : 'Nube';
+                            setUploadProgressText(
+                                `Subiendo ${i + 1}/${selectedFiles.length} a ${dest}: ${prog.percent}% (${formatFileSize(prog.loadedBytes)} / ${formatFileSize(prog.totalBytes)})`
+                            );
+                        }
+                    );
+                    if (result.driveFolderId) currentDriveFolderId = result.driveFolderId;
+                    if (result.driveFolderUrl) currentDriveFolderUrl = result.driveFolderUrl;
+                    if (result.warning && !uploadWarnings.includes(result.warning)) {
+                        uploadWarnings.push(result.warning);
+                    }
+                    uploadedItems.push(result.item);
+                } catch (fileErr: any) {
+                    console.error('File upload failed:', file.name, fileErr);
+                    failedNames.push(`${file.name}: ${fileErr?.message || 'Error al subir'}`);
+                }
             }
 
-            let pm = getPMData(selectedProject);
-            pm.files = [...(pm.files || []), ...uploadedItems];
-            pm = logActivity(
-                pm,
-                `Uploaded ${uploadedItems.length} file(s) to '${targetFolder}': ${uploadedItems.map(f => f.name).join(', ')}`
-            );
+            if (uploadedItems.length > 0) {
+                if (currentDriveFolderId) pm.driveFolderId = currentDriveFolderId;
+                if (currentDriveFolderUrl) pm.driveFolderUrl = currentDriveFolderUrl;
+                pm.files = [...(pm.files || []), ...uploadedItems];
+                pm = logActivity(
+                    pm,
+                    `Uploaded ${uploadedItems.length} file(s) to '${targetFolder}': ${uploadedItems.map(f => f.name).join(', ')}`
+                );
 
-            await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
+                await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
 
-            // Push directly to Google Drive via Apps Script Bridge (1 URL does everything!) or legacy Make photos webhook
-            if (directDriveEndpoint && uploadedItems.length > 0) {
-                setUploadProgressText('Syncing to Google Drive...');
-                try {
-                    const bridgeResp = await callDriveBridge(directDriveEndpoint, {
-                        action: 'UPLOAD_FILES',
-                        event: 'files_uploaded',
-                        folderName: pm.address || selectedProject.client,
-                        projectId: selectedProject.id,
-                        customerName: selectedProject.client,
-                        address: pm.address || selectedProject.name,
-                        driveFolderId: pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl) || '',
-                        driveFolderUrl: pm.driveFolderUrl || '',
-                        folder: targetFolder,
-                        photoCount: uploadedItems.length,
-                        photos: uploadedItems.map((f, idx) => ({
-                            id: f.id,
-                            index: idx + 1,
-                            name: f.name,
-                            url: f.url,
-                            folder: f.folder,
-                            size: f.size,
-                            mimeType: f.mimeType || 'image/jpeg'
-                        })),
-                        photoUrls: uploadedItems.map(f => f.url),
-                        triggeredAt: new Date().toISOString()
-                    });
+                // Push ONLY remaining unsynced lightweight files to Google Drive via Apps Script Bridge (or legacy Make webhook)
+                const pendingSyncItems = uploadedItems.filter(f => !f.syncedToDrive && f.url && f.url !== '#');
+                if (directDriveEndpoint && pendingSyncItems.length > 0) {
+                    setUploadProgressText('Sincronizando con Google Drive...');
+                    try {
+                        const bridgeResp = await callDriveBridge(directDriveEndpoint, {
+                            action: 'UPLOAD_FILES',
+                            event: 'files_uploaded',
+                            folderName: pm.address || selectedProject.client,
+                            projectId: selectedProject.id,
+                            customerName: selectedProject.client,
+                            address: pm.address || selectedProject.name,
+                            driveFolderId: pm.driveFolderId || extractDriveFolderId(pm.driveFolderUrl) || '',
+                            driveFolderUrl: pm.driveFolderUrl || '',
+                            folder: targetFolder,
+                            photoCount: pendingSyncItems.length,
+                            photos: pendingSyncItems.map((f, idx) => ({
+                                id: f.id,
+                                index: idx + 1,
+                                name: f.name,
+                                url: f.url,
+                                folder: f.folder,
+                                size: f.size,
+                                mimeType: f.mimeType || 'image/jpeg'
+                            })),
+                            photoUrls: pendingSyncItems.map(f => f.url),
+                            triggeredAt: new Date().toISOString()
+                        });
 
-                    if (bridgeResp.ok) {
-                        pm.files = applyDriveSyncResults(pm.files || [], uploadedItems, bridgeResp);
-                        if (bridgeResp.driveFolderId) pm.driveFolderId = bridgeResp.driveFolderId;
-                        if (bridgeResp.driveFolderUrl) pm.driveFolderUrl = bridgeResp.driveFolderUrl;
-                        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
+                        if (bridgeResp.ok) {
+                            pm.files = applyDriveSyncResults(pm.files || [], pendingSyncItems, bridgeResp);
+                            if (bridgeResp.driveFolderId) pm.driveFolderId = bridgeResp.driveFolderId;
+                            if (bridgeResp.driveFolderUrl) pm.driveFolderUrl = bridgeResp.driveFolderUrl;
+                            await savePMData(selectedProject.id, selectedProject.pipelineStage || 'NEW LEAD', pm);
+                        }
+                    } catch (syncErr) {
+                        console.error('Google Drive sync warning (files still saved in Cloud):', syncErr);
                     }
-                } catch (syncErr) {
-                    console.error('Google Drive sync warning (files still saved in Cloud):', syncErr);
                 }
+            }
+
+            if (failedNames.length > 0) {
+                alert(`Error al subir ${failedNames.length} archivo(s):\n\n${failedNames.join('\n')}`);
+            } else if (uploadWarnings.length > 0) {
+                setDriveSyncBanner(`⚠️ ${uploadWarnings[0]}`);
+            } else if (uploadedItems.some(i => i.syncedToDrive)) {
+                setDriveSyncBanner(`✓ ${uploadedItems.length} archivo(s) subido(s) directamente a Google Drive.`);
             }
         } catch (err: any) {
             console.error('Error uploading project files:', err);
@@ -1862,6 +1969,7 @@ const Schedule: React.FC<ScheduleProps> = ({
         } finally {
             setIsUploadingFiles(false);
             setUploadProgressText('');
+            setUploadProgressPercent(0);
             setUploadTargetFolder(null);
         }
     };
@@ -2120,9 +2228,12 @@ const Schedule: React.FC<ScheduleProps> = ({
         try {
             const res = await testDriveBridgeConnection(zapierWebhookUrl);
             if (res.ok) {
+                const isV3 = Boolean(res.supportsResumableUpload) || String(res.version || '').startsWith('3.');
                 setDriveTestState({
                     status: 'ok',
-                    message: `Conectado directo a Google Drive: "${res.rootFolderName || 'Coastal VA Projects'}"`,
+                    message: isV3
+                        ? `Conectado a Google Drive (Bridge v${res.version || '3.0'} • Videos y Fotos Pesadas ACTIVOS): "${res.rootFolderName || 'Coastal VA Projects'}"`
+                        : `Conectado a "${res.rootFolderName || 'Coastal VA Projects'}" (versión anterior v${res.version || '2.0'}). Copia el Script v3 abajo, activa Services (+) → Drive API y haz Deploy → New version para videos >50 MB.`,
                     folderUrl: res.rootFolderUrl
                 });
             } else {
@@ -2513,7 +2624,7 @@ const Schedule: React.FC<ScheduleProps> = ({
 
     return (
         <div className="space-y-6 pb-12">
-            {/* Hidden Cloud File & Camera Uploaders */}
+            {/* Hidden Cloud File, Photo Camera & Video Camera Uploaders */}
             <input 
                 type="file" 
                 ref={fileInputRef}
@@ -2526,6 +2637,14 @@ const Schedule: React.FC<ScheduleProps> = ({
                 type="file"
                 ref={cameraInputRef}
                 accept="image/*"
+                capture="environment"
+                className="hidden"
+                onChange={handleFileChange}
+            />
+            <input
+                type="file"
+                ref={videoCameraInputRef}
+                accept="video/*"
                 capture="environment"
                 className="hidden"
                 onChange={handleFileChange}
@@ -2577,10 +2696,10 @@ const Schedule: React.FC<ScheduleProps> = ({
                     <div className="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-3">
                         <div>
                             <h4 className="font-extrabold text-xs text-cyan-400 uppercase tracking-wider flex items-center gap-2">
-                                Google Drive Direct Sync (Sin Make.com — Gratis)
+                                Google Drive Direct Sync v3 (Videos y Fotos Pesadas — Sin Límite de 50 MB)
                             </h4>
                             <p className="text-[11px] text-slate-300 mt-0.5">
-                                1 sola URL de <strong>Google Apps Script</strong> crea carpetas, sube fotos del lead y sube fotos futuras directo a tu Google Drive (sin límites ni login en iPad).
+                                1 sola URL de <strong>Google Apps Script v3</strong> crea carpetas y sube <strong>videos pesados (MP4/MOV/4K) y fotos originales</strong> directo a tu Google Drive por bloques (sin login de Google en iPads).
                             </p>
                         </div>
                         <span className={`text-[10px] font-black px-2.5 py-1 rounded-full border ${
@@ -2678,11 +2797,11 @@ const Schedule: React.FC<ScheduleProps> = ({
 
                     {/* Quick 4-step Setup Instructions */}
                     <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 text-[11px] text-slate-300 space-y-1">
-                        <p className="font-black text-cyan-400 uppercase text-[10px] tracking-wider">Instalación en 2 minutos (1 sola vez):</p>
-                        <p>1. Haz clic en <strong>Copy Script Code</strong> arriba y abre <a href="https://script.google.com" target="_blank" rel="noopener noreferrer" className="text-cyan-300 underline font-bold">script.google.com</a> → <strong>New project</strong>.</p>
-                        <p>2. Borra el texto, pega el código y (opcional) pon tu ID de carpeta en <code className="text-cyan-300">ROOT_FOLDER_ID</code> (si lo dejas vacío crea <em>Coastal VA Projects</em>).</p>
-                        <p>3. Clic en <strong>Deploy → New deployment → Web app</strong> → Execute as: <strong>Me</strong> → Who has access: <strong>Anyone</strong> → Autorizar.</p>
-                        <p>4. Pega aquí arriba la <strong>Web app URL</strong> (termina en <code className="text-cyan-300">/exec</code>) y pulsa <strong>Test Connection</strong>.</p>
+                        <p className="font-black text-cyan-400 uppercase text-[10px] tracking-wider">Instalación / Actualización a v3 (Videos y Fotos Pesadas sin límite):</p>
+                        <p>1. Haz clic en <strong>Copy Script Code</strong> arriba y abre tu proyecto en <a href="https://script.google.com" target="_blank" rel="noopener noreferrer" className="text-cyan-300 underline font-bold">script.google.com</a>.</p>
+                        <p>2. Reemplaza todo el código por el Script v3 y guarda (<code className="text-cyan-300">Ctrl+S</code>).</p>
+                        <p>3. En el menú izquierdo de Apps Script, pulsa <strong>Services (+)</strong> → busca <strong>Drive API</strong> → <strong>Add</strong> (necesario para videos &gt;50 MB).</p>
+                        <p>4. Si ya tenías una URL: <strong>Deploy → Manage deployments → ✏️ Edit → Version: New version → Deploy</strong> (o <strong>New deployment → Web app → Execute as: Me → Who has access: Anyone</strong>) y pulsa <strong>Test Connection</strong>.</p>
                     </div>
                 </div>
             )}
@@ -3273,12 +3392,13 @@ const Schedule: React.FC<ScheduleProps> = ({
                             const pm = getPMData(p);
                             const allFiles = pm.files || [];
                             const photoFiles = allFiles.filter(f => isImageFileItem(f) && f.url && f.url !== '#');
+                            const videoFiles = allFiles.filter(f => isVideoFileItem(f) && (f.url || f.driveFileUrl));
                             return (
                                 <div key={p.id} className="p-4 hover:bg-slate-50 transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white">
                                     <div className="flex items-center gap-3 min-w-0">
                                         {photoFiles.length > 0 ? (
                                             <img
-                                                src={photoFiles[0].url}
+                                                src={photoFiles[0].thumbnailUrl || photoFiles[0].url}
                                                 alt={p.client}
                                                 className="w-11 h-11 rounded-xl object-cover border border-slate-200 shrink-0 shadow-sm"
                                             />
@@ -3294,6 +3414,11 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         <span className="text-[10px] text-cyan-700 font-black bg-cyan-50 border border-cyan-100 px-2.5 py-1 rounded-xl">
                                             📷 {photoFiles.length} {photoFiles.length === 1 ? 'photo' : 'photos'}
                                         </span>
+                                        {videoFiles.length > 0 && (
+                                            <span className="text-[10px] text-violet-700 font-black bg-violet-50 border border-violet-100 px-2.5 py-1 rounded-xl">
+                                                🎬 {videoFiles.length} {videoFiles.length === 1 ? 'video' : 'videos'}
+                                            </span>
+                                        )}
                                         <span className="text-[10px] text-slate-500 font-bold bg-slate-100 px-2.5 py-1 rounded-xl">
                                             {allFiles.length} total files
                                         </span>
@@ -3555,28 +3680,39 @@ const Schedule: React.FC<ScheduleProps> = ({
                                             </div>
                                         )}
 
-                                        {/* Site Photos Quick Gallery on Overview */}
+                                        {/* Site Photos & Videos Quick Gallery on Overview */}
                                         {(() => {
                                             const pm = getPMData(selectedProject);
-                                            const photoItems = (pm.files || []).filter(f => isImageFileItem(f) && f.url && f.url !== '#');
+                                            const visualMediaItems = (pm.files || []).filter(
+                                                f => (isImageFileItem(f) || isVideoFileItem(f)) && ((f.url && f.url !== '#') || f.driveFileUrl)
+                                            );
                                             return (
                                                 <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-3">
                                                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
                                                         <div className="flex items-center gap-2">
                                                             <Camera className="w-4 h-4 text-cyan-600" />
                                                             <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider">
-                                                                Site Photos ({photoItems.length})
+                                                                Site Photos & Videos ({visualMediaItems.length})
                                                             </h4>
                                                         </div>
-                                                        <div className="flex items-center gap-2">
+                                                        <div className="flex flex-wrap items-center gap-1.5">
                                                             <button
                                                                 type="button"
                                                                 disabled={isUploadingFiles}
-                                                                onClick={() => triggerFileMockUpload('Photos & Videos', true)}
+                                                                onClick={() => triggerFileMockUpload('Photos & Videos', 'photo')}
                                                                 className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-sm"
                                                             >
                                                                 {isUploadingFiles ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
-                                                                Take Photo
+                                                                Photo
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                disabled={isUploadingFiles}
+                                                                onClick={() => triggerFileMockUpload('Photos & Videos', 'video')}
+                                                                className="bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-sm"
+                                                            >
+                                                                <Video className="w-3.5 h-3.5" />
+                                                                Video
                                                             </button>
                                                             <button
                                                                 type="button"
@@ -3588,10 +3724,25 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                         </div>
                                                     </div>
 
-                                                    {photoItems.length === 0 ? (
+                                                    {isUploadingFiles && (
+                                                        <div className="bg-cyan-50 border border-cyan-200 rounded-xl p-2.5 space-y-1.5">
+                                                            <div className="flex items-center justify-between text-[11px] font-bold text-cyan-900">
+                                                                <span className="truncate pr-2">{uploadProgressText || 'Subiendo a Google Drive...'}</span>
+                                                                <span className="shrink-0 font-black">{uploadProgressPercent}%</span>
+                                                            </div>
+                                                            <div className="w-full h-2 bg-cyan-200/70 rounded-full overflow-hidden">
+                                                                <div
+                                                                    className="h-full bg-cyan-600 transition-all duration-200 rounded-full"
+                                                                    style={{ width: `${Math.max(4, uploadProgressPercent)}%` }}
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                    )}
+
+                                                    {visualMediaItems.length === 0 ? (
                                                         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-50 border border-dashed border-slate-200 rounded-xl p-4">
                                                             <span className="text-xs text-slate-500 font-medium">
-                                                                No site photos uploaded yet. Take photos on site or add from your iPad gallery.
+                                                                No site photos or videos uploaded yet. Take photos, record videos, or add heavy files directly to Google Drive.
                                                             </span>
                                                             <button
                                                                 type="button"
@@ -3599,29 +3750,53 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                                 onClick={() => triggerFileMockUpload('Photos & Videos', false)}
                                                                 className="bg-white hover:bg-slate-100 text-[#0a192f] border border-slate-200 px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1"
                                                             >
-                                                                <Upload className="w-3.5 h-3.5 text-cyan-600" /> Add Photos
+                                                                <Upload className="w-3.5 h-3.5 text-cyan-600" /> Add Photos / Videos
                                                             </button>
                                                         </div>
                                                     ) : (
                                                         <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
-                                                            {photoItems.slice(0, 8).map((photo, idx) => (
-                                                                <button
-                                                                    key={photo.id}
-                                                                    type="button"
-                                                                    onClick={() => setLightboxState({ items: photoItems, index: idx })}
-                                                                    className="group relative aspect-square rounded-xl overflow-hidden border border-slate-200 bg-slate-100 hover:ring-2 hover:ring-cyan-500 transition-all"
-                                                                >
-                                                                    <img
-                                                                        src={photo.url}
-                                                                        alt={photo.name}
-                                                                        loading="lazy"
-                                                                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                                                                    />
-                                                                    <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/75 to-transparent px-1.5 py-1 text-left">
-                                                                        <span className="text-[9px] text-white font-bold block truncate">{photo.name}</span>
-                                                                    </div>
-                                                                </button>
-                                                            ))}
+                                                            {visualMediaItems.slice(0, 8).map((item, idx) => {
+                                                                const isVid = isVideoFileItem(item);
+                                                                const thumbSrc = isVid
+                                                                    ? (item.thumbnailUrl || (item.driveFileId ? `https://drive.google.com/thumbnail?id=${item.driveFileId}&sz=w800` : ''))
+                                                                    : (item.thumbnailUrl || item.url);
+                                                                return (
+                                                                    <button
+                                                                        key={item.id}
+                                                                        type="button"
+                                                                        onClick={() => setLightboxState({ items: visualMediaItems, index: idx })}
+                                                                        className="group relative aspect-square rounded-xl overflow-hidden border border-slate-200 bg-slate-900 hover:ring-2 hover:ring-cyan-500 transition-all"
+                                                                    >
+                                                                        {thumbSrc ? (
+                                                                            <img
+                                                                                src={thumbSrc}
+                                                                                alt={item.name}
+                                                                                loading="lazy"
+                                                                                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                                                            />
+                                                                        ) : (
+                                                                            <div className="w-full h-full flex items-center justify-center bg-slate-900 text-cyan-400">
+                                                                                <Video className="w-8 h-8" />
+                                                                            </div>
+                                                                        )}
+                                                                        {isVid && (
+                                                                            <>
+                                                                                <span className="absolute top-1.5 left-1.5 bg-violet-600/95 text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md shadow">
+                                                                                    VIDEO
+                                                                                </span>
+                                                                                <div className="absolute inset-0 flex items-center justify-center bg-slate-950/30">
+                                                                                    <div className="bg-white/90 text-[#0a192f] p-2 rounded-full shadow-lg">
+                                                                                        <Play className="w-4 h-4 fill-current" />
+                                                                                    </div>
+                                                                                </div>
+                                                                            </>
+                                                                        )}
+                                                                        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/80 to-transparent px-1.5 py-1 text-left">
+                                                                            <span className="text-[9px] text-white font-bold block truncate">{item.name}</span>
+                                                                        </div>
+                                                                    </button>
+                                                                );
+                                                            })}
                                                         </div>
                                                     )}
                                                 </div>
@@ -3769,7 +3944,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         <button 
                                             type="button" 
                                             disabled={isUploadingFiles}
-                                            onClick={() => triggerFileMockUpload('Photos & Videos', true)}
+                                            onClick={() => triggerFileMockUpload('Photos & Videos', 'photo')}
                                             className="bg-[#0a192f] hover:bg-slate-800 disabled:opacity-50 text-cyan-400 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5"
                                         >
                                             <Camera className="w-4 h-4" /> Take Photo
@@ -3777,10 +3952,18 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         <button 
                                             type="button" 
                                             disabled={isUploadingFiles}
+                                            onClick={() => triggerFileMockUpload('Photos & Videos', 'video')}
+                                            className="bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5"
+                                        >
+                                            <Video className="w-4 h-4" /> Record Video
+                                        </button>
+                                        <button 
+                                            type="button" 
+                                            disabled={isUploadingFiles}
                                             onClick={() => triggerFileMockUpload('Photos & Videos', false)}
                                             className="bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
                                         >
-                                            <Upload className="w-4 h-4 text-slate-500" /> Upload Photos / Docs
+                                            <Upload className="w-4 h-4 text-slate-500" /> Upload Photos / Videos
                                         </button>
                                         <button 
                                             type="submit" 
@@ -4180,13 +4363,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 </div>
                             )}
 
-                            {/* FILES TAB (CLOUD PHOTO GALLERY + GOOGLE DRIVE SYNC) */}
+                            {/* FILES TAB (CLOUD PHOTO & VIDEO GALLERY + DIRECT GOOGLE DRIVE SYNC) */}
                             {projectDetailTab === 'Files' && (() => {
                                 const pm = getPMData(selectedProject);
                                 const allFiles = pm.files || [];
                                 const mediaFiles = allFiles.filter(f => f.folder === 'Photos & Videos');
-                                const imageFiles = mediaFiles.filter(f => isImageFileItem(f) && f.url && f.url !== '#');
-                                const nonImageMedia = mediaFiles.filter(f => !isImageFileItem(f) || !f.url || f.url === '#');
+                                const visualMediaFiles = mediaFiles.filter(
+                                    f => (isImageFileItem(f) || isVideoFileItem(f)) && ((f.url && f.url !== '#') || f.driveFileUrl)
+                                );
+                                const nonVisualMedia = mediaFiles.filter(
+                                    f => !(isImageFileItem(f) || isVideoFileItem(f)) || (!(f.url && f.url !== '#') && !f.driveFileUrl)
+                                );
                                 const docFolders: ProjectFileFolder[] = ['proposal', 'Contract & CO', 'Invoices'];
 
                                 return (
@@ -4197,7 +4384,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 <div>
                                                     <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider flex items-center gap-2">
                                                         <ImageIcon className="w-4 h-4 text-cyan-600" />
-                                                        Project Photos & Files (App Cloud + Google Drive)
+                                                        Project Photos, Videos & Files (App Cloud + Google Drive)
                                                     </h4>
                                                     <span className="text-[10px] text-slate-400 font-bold block mt-0.5">
                                                         Drive Folder: {pm.address || selectedProject.client} • {allFiles.length} total file(s)
@@ -4258,7 +4445,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 <div className={`rounded-xl px-3.5 py-2 text-xs font-bold flex items-center gap-2 border ${
                                                     driveSyncBanner.startsWith('✓')
                                                         ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                                                        : driveSyncBanner.startsWith('Error') || driveSyncBanner.startsWith('Actualiza')
+                                                        : driveSyncBanner.startsWith('Error') || driveSyncBanner.startsWith('Actualiza') || driveSyncBanner.startsWith('⚠️')
                                                             ? 'bg-amber-50 border-amber-200 text-amber-800'
                                                             : 'bg-cyan-50 border-cyan-200 text-cyan-800'
                                                 }`}>
@@ -4294,124 +4481,186 @@ const Schedule: React.FC<ScheduleProps> = ({
                                                 </div>
                                             )}
 
-                                            {/* Primary Photo Capture & Upload Buttons */}
-                                            <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200/70 rounded-2xl p-3.5">
-                                                <div className="flex items-center gap-2.5">
-                                                    <div className="bg-cyan-100 text-cyan-700 p-2 rounded-xl">
-                                                        <Camera className="w-5 h-5" />
+                                            {/* Primary Photo & Video Capture / Upload Bar */}
+                                            <div className="bg-slate-50 border border-slate-200/70 rounded-2xl p-3.5 space-y-3">
+                                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                                    <div className="flex items-center gap-2.5">
+                                                        <div className="bg-cyan-100 text-cyan-700 p-2 rounded-xl">
+                                                            <Camera className="w-5 h-5" />
+                                                        </div>
+                                                        <div>
+                                                            <h5 className="font-black text-xs text-[#0a192f] uppercase tracking-wide">
+                                                                Photos & Videos ({mediaFiles.length})
+                                                            </h5>
+                                                            <p className="text-[10px] text-slate-500 font-medium">
+                                                                {isUploadingFiles
+                                                                    ? uploadProgressText
+                                                                    : 'Videos pesados (MP4/MOV/4K) y fotos originales se suben por bloques directo a Google Drive.'}
+                                                            </p>
+                                                        </div>
                                                     </div>
-                                                    <div>
-                                                        <h5 className="font-black text-xs text-[#0a192f] uppercase tracking-wide">
-                                                            Photos & Videos ({mediaFiles.length})
-                                                        </h5>
-                                                        <p className="text-[10px] text-slate-500 font-medium">
-                                                            {isUploadingFiles
-                                                                ? uploadProgressText
-                                                                : 'Compressed automatically for fast iPad upload & instant gallery viewing.'}
-                                                        </p>
+
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <button
+                                                            type="button"
+                                                            disabled={isUploadingFiles}
+                                                            onClick={() => triggerFileMockUpload('Photos & Videos', 'photo')}
+                                                            className="bg-[#0a192f] hover:bg-slate-800 disabled:opacity-50 text-cyan-400 px-3.5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
+                                                        >
+                                                            {isUploadingFiles ? <Loader2 className="w-4 h-4 animate-spin" /> : <Camera className="w-4 h-4" />}
+                                                            Take Photo
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            disabled={isUploadingFiles}
+                                                            onClick={() => triggerFileMockUpload('Photos & Videos', 'video')}
+                                                            className="bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white px-3.5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
+                                                        >
+                                                            <Video className="w-4 h-4" />
+                                                            Record Video
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            disabled={isUploadingFiles}
+                                                            onClick={() => triggerFileMockUpload('Photos & Videos', false)}
+                                                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
+                                                        >
+                                                            <Upload className="w-4 h-4" />
+                                                            Upload Photos / Videos
+                                                        </button>
                                                     </div>
                                                 </div>
 
-                                                <div className="flex flex-wrap items-center gap-2">
-                                                    <button
-                                                        type="button"
-                                                        disabled={isUploadingFiles}
-                                                        onClick={() => triggerFileMockUpload('Photos & Videos', true)}
-                                                        className="bg-[#0a192f] hover:bg-slate-800 disabled:opacity-50 text-cyan-400 px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
-                                                    >
-                                                        {isUploadingFiles ? <Loader2 className="w-4 h-4 animate-spin" /> : <Camera className="w-4 h-4" />}
-                                                        Take Photo
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        disabled={isUploadingFiles}
-                                                        onClick={() => triggerFileMockUpload('Photos & Videos', false)}
-                                                        className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
-                                                    >
-                                                        <Upload className="w-4 h-4" />
-                                                        Upload Photos
-                                                    </button>
-                                                </div>
+                                                {isUploadingFiles && (
+                                                    <div className="space-y-1.5 pt-1">
+                                                        <div className="flex items-center justify-between text-[11px] font-bold text-[#0a192f]">
+                                                            <span className="truncate pr-2 flex items-center gap-1.5">
+                                                                <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-600 shrink-0" />
+                                                                {uploadProgressText || 'Subiendo archivos a Google Drive...'}
+                                                            </span>
+                                                            <span className="font-black text-cyan-700 shrink-0">{uploadProgressPercent}%</span>
+                                                        </div>
+                                                        <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                                                            <div
+                                                                className="h-full bg-gradient-to-r from-cyan-500 to-emerald-500 transition-all duration-200 rounded-full"
+                                                                style={{ width: `${Math.max(4, uploadProgressPercent)}%` }}
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                )}
                                             </div>
 
-                                            {/* Visual Photo Gallery Grid */}
-                                            {imageFiles.length === 0 && nonImageMedia.length === 0 ? (
+                                            {/* Visual Photo & Video Gallery Grid */}
+                                            {visualMediaFiles.length === 0 && nonVisualMedia.length === 0 ? (
                                                 <div className="border-2 border-dashed border-slate-200 rounded-2xl p-8 text-center space-y-2 bg-slate-50/50">
                                                     <ImageIcon className="w-9 h-9 text-slate-300 mx-auto" />
-                                                    <p className="text-xs font-bold text-slate-500">No site photos uploaded yet for this project.</p>
-                                                    <p className="text-[10px] text-slate-400">Tap <strong>Take Photo</strong> on your iPad/phone or <strong>Upload Photos</strong> to add multiple photos at once.</p>
+                                                    <p className="text-xs font-bold text-slate-500">No site photos or videos uploaded yet for this project.</p>
+                                                    <p className="text-[10px] text-slate-400">Tap <strong>Take Photo</strong>, <strong>Record Video</strong>, or <strong>Upload Photos / Videos</strong> to add heavy photos & videos directly to Google Drive.</p>
                                                 </div>
                                             ) : (
                                                 <>
-                                                    {imageFiles.length > 0 && (
+                                                    {visualMediaFiles.length > 0 && (
                                                         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
-                                                            {imageFiles.map((photo, idx) => (
-                                                                <div
-                                                                    key={photo.id}
-                                                                    className="group bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm hover:shadow-md hover:border-cyan-300 transition-all flex flex-col"
-                                                                >
+                                                            {visualMediaFiles.map((mediaItem, idx) => {
+                                                                const isVid = isVideoFileItem(mediaItem);
+                                                                const thumbSrc = isVid
+                                                                    ? (mediaItem.thumbnailUrl || (mediaItem.driveFileId ? `https://drive.google.com/thumbnail?id=${mediaItem.driveFileId}&sz=w800` : ''))
+                                                                    : (mediaItem.thumbnailUrl || mediaItem.url);
+                                                                return (
                                                                     <div
-                                                                        onClick={() => setLightboxState({ items: imageFiles, index: idx })}
-                                                                        className="relative aspect-[4/3] bg-slate-100 overflow-hidden cursor-pointer"
+                                                                        key={mediaItem.id}
+                                                                        className="group bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-sm hover:shadow-md hover:border-cyan-300 transition-all flex flex-col"
                                                                     >
-                                                                        <img
-                                                                            src={photo.url}
-                                                                            alt={photo.name}
-                                                                            loading="lazy"
-                                                                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                                                                        />
-                                                                        {photo.syncedToDrive && (
-                                                                            <span className="absolute top-2 left-2 bg-emerald-600/90 text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md shadow">
-                                                                                Drive Synced
-                                                                            </span>
-                                                                        )}
-                                                                        <div className="absolute inset-0 bg-slate-950/0 group-hover:bg-slate-950/25 transition-colors flex items-center justify-center">
-                                                                            <Eye className="w-6 h-6 text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow" />
+                                                                        <div
+                                                                            onClick={() => setLightboxState({ items: visualMediaFiles, index: idx })}
+                                                                            className={`relative aspect-[4/3] overflow-hidden cursor-pointer ${isVid ? 'bg-slate-900' : 'bg-slate-100'}`}
+                                                                        >
+                                                                            {thumbSrc ? (
+                                                                                <img
+                                                                                    src={thumbSrc}
+                                                                                    alt={mediaItem.name}
+                                                                                    loading="lazy"
+                                                                                    onError={(e) => {
+                                                                                        if (isVid) {
+                                                                                            (e.currentTarget as HTMLImageElement).style.display = 'none';
+                                                                                        }
+                                                                                    }}
+                                                                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                                                                                />
+                                                                            ) : (
+                                                                                <div className="w-full h-full flex flex-col items-center justify-center text-cyan-400 gap-1">
+                                                                                    <Video className="w-9 h-9" />
+                                                                                    <span className="text-[9px] font-black uppercase tracking-wider text-slate-300">Video in Drive</span>
+                                                                                </div>
+                                                                            )}
+                                                                            <div className="absolute top-2 left-2 flex items-center gap-1">
+                                                                                {isVid && (
+                                                                                    <span className="bg-violet-600/95 text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md shadow flex items-center gap-0.5">
+                                                                                        <Video className="w-2.5 h-2.5" /> VIDEO
+                                                                                    </span>
+                                                                                )}
+                                                                                {mediaItem.syncedToDrive && (
+                                                                                    <span className="bg-emerald-600/90 text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md shadow">
+                                                                                        Drive Synced
+                                                                                    </span>
+                                                                                )}
+                                                                            </div>
+                                                                            {isVid ? (
+                                                                                <div className="absolute inset-0 bg-slate-950/25 group-hover:bg-slate-950/40 transition-colors flex items-center justify-center">
+                                                                                    <div className="bg-white/95 text-[#0a192f] p-2.5 rounded-full shadow-xl group-hover:scale-110 transition-transform">
+                                                                                        <Play className="w-5 h-5 fill-current" />
+                                                                                    </div>
+                                                                                </div>
+                                                                            ) : (
+                                                                                <div className="absolute inset-0 bg-slate-950/0 group-hover:bg-slate-950/25 transition-colors flex items-center justify-center">
+                                                                                    <Eye className="w-6 h-6 text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow" />
+                                                                                </div>
+                                                                            )}
+                                                                        </div>
+                                                                        <div className="p-2.5 flex items-center justify-between gap-2 bg-white">
+                                                                            <div className="min-w-0">
+                                                                                <p className="text-[10px] font-bold text-slate-800 truncate" title={mediaItem.name}>{mediaItem.name}</p>
+                                                                                <p className="text-[9px] text-slate-400 font-semibold">{mediaItem.size} • {mediaItem.date}</p>
+                                                                            </div>
+                                                                            <div className="flex items-center gap-1 shrink-0">
+                                                                                <a
+                                                                                    href={mediaItem.driveFileUrl || mediaItem.url}
+                                                                                    target="_blank"
+                                                                                    rel="noopener noreferrer"
+                                                                                    className="p-1.5 rounded-lg hover:bg-cyan-50 text-slate-400 hover:text-cyan-600"
+                                                                                    title={isVid ? 'Open video in Google Drive' : 'Open full size'}
+                                                                                >
+                                                                                    <ExternalLink className="w-3.5 h-3.5" />
+                                                                                </a>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() => handleDeleteProjectFile(mediaItem)}
+                                                                                    className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                                                                                    title={isVid ? 'Delete video' : 'Delete photo'}
+                                                                                >
+                                                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                                                </button>
+                                                                            </div>
                                                                         </div>
                                                                     </div>
-                                                                    <div className="p-2.5 flex items-center justify-between gap-2 bg-white">
-                                                                        <div className="min-w-0">
-                                                                            <p className="text-[10px] font-bold text-slate-800 truncate" title={photo.name}>{photo.name}</p>
-                                                                            <p className="text-[9px] text-slate-400 font-semibold">{photo.size} • {photo.date}</p>
-                                                                        </div>
-                                                                        <div className="flex items-center gap-1 shrink-0">
-                                                                            <a
-                                                                                href={photo.driveFileUrl || photo.url}
-                                                                                target="_blank"
-                                                                                rel="noopener noreferrer"
-                                                                                className="p-1.5 rounded-lg hover:bg-cyan-50 text-slate-400 hover:text-cyan-600"
-                                                                                title="Open full size"
-                                                                            >
-                                                                                <ExternalLink className="w-3.5 h-3.5" />
-                                                                            </a>
-                                                                            <button
-                                                                                type="button"
-                                                                                onClick={() => handleDeleteProjectFile(photo)}
-                                                                                className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600"
-                                                                                title="Delete photo"
-                                                                            >
-                                                                                <Trash2 className="w-3.5 h-3.5" />
-                                                                            </button>
-                                                                        </div>
-                                                                    </div>
-                                                                </div>
-                                                            ))}
+                                                                );
+                                                            })}
                                                         </div>
                                                     )}
 
-                                                    {nonImageMedia.length > 0 && (
+                                                    {nonVisualMedia.length > 0 && (
                                                         <div className="space-y-1.5 pt-2">
                                                             <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Other Media Files</span>
                                                             <div className="grid sm:grid-cols-2 gap-2">
-                                                                {nonImageMedia.map(f => (
+                                                                {nonVisualMedia.map(f => (
                                                                     <div key={f.id} className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
                                                                         <a
-                                                                            href={f.url}
-                                                                            target={f.url !== '#' ? '_blank' : undefined}
+                                                                            href={f.driveFileUrl || f.url}
+                                                                            target={(f.driveFileUrl || f.url) !== '#' ? '_blank' : undefined}
                                                                             rel="noopener noreferrer"
                                                                             className="text-xs font-bold text-cyan-700 hover:underline truncate"
                                                                         >
-                                                                            🎬 {f.name} ({f.size})
+                                                                            📎 {f.name} ({f.size})
                                                                         </a>
                                                                         <button
                                                                             type="button"
@@ -5406,7 +5655,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 />
                             </div>
 
-                            {/* SITE PHOTOS CAPTURE (App Cloud Gallery + Automatic Google Drive Upload!) */}
+                            {/* SITE PHOTOS & VIDEOS CAPTURE (Direct Google Drive Resumable Upload for Heavy Photos & Videos!) */}
                             <div className="bg-cyan-50/70 border-2 border-dashed border-cyan-300 rounded-2xl p-3.5 space-y-2.5">
                                 <input
                                     type="file"
@@ -5421,8 +5670,19 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 />
                                 <input
                                     type="file"
+                                    ref={leadVideoInputRef}
+                                    accept="video/*"
+                                    capture="environment"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                        handleAddLeadPhotos(e.target.files);
+                                        e.target.value = '';
+                                    }}
+                                />
+                                <input
+                                    type="file"
                                     ref={leadGalleryInputRef}
-                                    accept="image/*"
+                                    accept="image/*,video/*"
                                     multiple
                                     className="hidden"
                                     onChange={(e) => {
@@ -5438,14 +5698,17 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         </div>
                                         <div>
                                             <span className="font-black text-[11px] uppercase tracking-wide text-[#0a192f] block">
-                                                Site Photos / Fotos del Sitio ({newLeadPhotos.length})
+                                                Site Photos & Videos / Fotos y Videos ({newLeadPhotos.length})
                                             </span>
                                             <span className="text-[10px] text-cyan-800 font-medium block">
-                                                Saved in App Gallery & sent to Google Drive folder on creation
+                                                Videos pesados y fotos originales se suben directo a tu carpeta de Google Drive
+                                                {newLeadPhotos.length > 0 && (
+                                                    <> • <strong>{formatFileSize(newLeadPhotos.reduce((acc, p) => acc + (p.file?.size || 0), 0))}</strong></>
+                                                )}
                                             </span>
                                         </div>
                                     </div>
-                                    <div className="flex items-center gap-1.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
                                         <button
                                             type="button"
                                             disabled={isCreatingLead}
@@ -5457,29 +5720,78 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         <button
                                             type="button"
                                             disabled={isCreatingLead}
+                                            onClick={() => leadVideoInputRef.current?.click()}
+                                            className="bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white px-3 py-2 rounded-xl font-black text-[10px] uppercase tracking-wider flex items-center gap-1 shadow-sm transition-all"
+                                        >
+                                            <Video className="w-3.5 h-3.5" /> Record Video
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={isCreatingLead}
                                             onClick={() => leadGalleryInputRef.current?.click()}
                                             className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-2 rounded-xl font-black text-[10px] uppercase tracking-wider flex items-center gap-1 shadow-sm transition-all"
                                         >
-                                            <ImageIcon className="w-3.5 h-3.5" /> Add Photos
+                                            <ImageIcon className="w-3.5 h-3.5" /> Add Photos / Videos
                                         </button>
                                     </div>
                                 </div>
 
+                                {isCreatingLead && leadUploadStatus && (
+                                    <div className="bg-white/90 border border-cyan-200 rounded-xl p-2.5 space-y-1.5">
+                                        <div className="flex items-center justify-between text-[10px] font-bold text-[#0a192f]">
+                                            <span className="truncate pr-2 flex items-center gap-1.5">
+                                                <Loader2 className="w-3 h-3 animate-spin text-cyan-600 shrink-0" />
+                                                {leadUploadStatus}
+                                            </span>
+                                            <span className="font-black text-cyan-700 shrink-0">{leadUploadPercent}%</span>
+                                        </div>
+                                        <div className="w-full h-2 bg-cyan-100 rounded-full overflow-hidden">
+                                            <div
+                                                className="h-full bg-gradient-to-r from-cyan-500 to-emerald-500 transition-all duration-200 rounded-full"
+                                                style={{ width: `${Math.max(4, leadUploadPercent)}%` }}
+                                            />
+                                        </div>
+                                    </div>
+                                )}
+
                                 {newLeadPhotos.length > 0 && (
-                                    <div className="grid grid-cols-4 gap-2 pt-1">
-                                        {newLeadPhotos.map((photo) => (
-                                            <div key={photo.id} className="relative aspect-square rounded-xl overflow-hidden border border-cyan-200 bg-white shadow-sm group">
-                                                <img
-                                                    src={photo.previewUrl}
-                                                    alt={photo.name}
-                                                    className="w-full h-full object-cover"
-                                                />
+                                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-1">
+                                        {newLeadPhotos.map((media) => (
+                                            <div key={media.id} className={`relative aspect-square rounded-xl overflow-hidden border border-cyan-200 shadow-sm group ${media.isVideo ? 'bg-slate-900' : 'bg-white'}`}>
+                                                {media.isVideo ? (
+                                                    <>
+                                                        <video
+                                                            src={media.previewUrl}
+                                                            muted
+                                                            playsInline
+                                                            preload="metadata"
+                                                            className="w-full h-full object-cover"
+                                                        />
+                                                        <span className="absolute top-1 left-1 bg-violet-600/95 text-white text-[8px] font-black uppercase px-1.5 py-0.5 rounded-md shadow flex items-center gap-0.5">
+                                                            <Video className="w-2.5 h-2.5" /> VID
+                                                        </span>
+                                                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                                            <div className="bg-white/85 text-[#0a192f] p-1.5 rounded-full shadow">
+                                                                <Play className="w-3.5 h-3.5 fill-current" />
+                                                            </div>
+                                                        </div>
+                                                    </>
+                                                ) : (
+                                                    <img
+                                                        src={media.previewUrl}
+                                                        alt={media.name}
+                                                        className="w-full h-full object-cover"
+                                                    />
+                                                )}
+                                                <span className="absolute bottom-1 left-1 right-1 bg-slate-950/75 text-white text-[8px] font-bold px-1.5 py-0.5 rounded text-center truncate">
+                                                    {media.sizeLabel}
+                                                </span>
                                                 <button
                                                     type="button"
                                                     disabled={isCreatingLead}
-                                                    onClick={() => handleRemoveLeadPhoto(photo.id)}
+                                                    onClick={() => handleRemoveLeadPhoto(media.id)}
                                                     className="absolute top-1 right-1 bg-rose-600 hover:bg-rose-500 text-white p-0.5 rounded-full shadow"
-                                                    title="Remove photo"
+                                                    title={media.isVideo ? 'Remove video' : 'Remove photo'}
                                                 >
                                                     <X className="w-3 h-3" />
                                                 </button>
@@ -5787,10 +6099,13 @@ const Schedule: React.FC<ScheduleProps> = ({
                 </div>
             )}
 
-            {/* ── FULLSCREEN PHOTO LIGHTBOX VIEWER ── */}
+            {/* ── FULLSCREEN PHOTO & VIDEO LIGHTBOX VIEWER ── */}
             {lightboxState && lightboxState.items[lightboxState.index] && (() => {
-                const currentPhoto = lightboxState.items[lightboxState.index];
+                const currentItem = lightboxState.items[lightboxState.index];
+                const isCurrentVideo = isVideoFileItem(currentItem);
                 const total = lightboxState.items.length;
+                const drivePreviewUrl = currentItem.previewUrl || (currentItem.driveFileId ? `https://drive.google.com/file/d/${currentItem.driveFileId}/preview` : '');
+                const downloadHref = currentItem.downloadUrl || (currentItem.driveFileId ? `https://drive.google.com/uc?export=download&id=${currentItem.driveFileId}` : currentItem.url);
                 return (
                     <div
                         className="fixed inset-0 bg-slate-950/95 backdrop-blur-md z-[90] flex flex-col justify-between p-4 md:p-6 select-none"
@@ -5802,33 +6117,39 @@ const Schedule: React.FC<ScheduleProps> = ({
                             onClick={(e) => e.stopPropagation()}
                         >
                             <div className="min-w-0">
-                                <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full">
-                                    Photo {lightboxState.index + 1} of {total}
+                                <span className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border ${
+                                    isCurrentVideo
+                                        ? 'bg-violet-500/20 text-violet-300 border-violet-500/30'
+                                        : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'
+                                }`}>
+                                    {isCurrentVideo ? 'Video' : 'Photo'} {lightboxState.index + 1} of {total}
                                 </span>
-                                <h4 className="font-bold text-sm truncate mt-1">{currentPhoto.name}</h4>
-                                <p className="text-[11px] text-slate-400">{currentPhoto.size} • {currentPhoto.date}</p>
+                                <h4 className="font-bold text-sm truncate mt-1">{currentItem.name}</h4>
+                                <p className="text-[11px] text-slate-400">{currentItem.size} • {currentItem.date}</p>
                             </div>
                             <div className="flex items-center gap-2">
                                 <a
-                                    href={currentPhoto.driveFileUrl || currentPhoto.url}
+                                    href={currentItem.driveFileUrl || currentItem.url}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="bg-white/10 hover:bg-white/20 text-white px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5"
                                 >
-                                    <ExternalLink className="w-4 h-4" /> Open Full Size
+                                    <ExternalLink className="w-4 h-4" /> {isCurrentVideo ? 'Open in Drive' : 'Open Full Size'}
                                 </a>
                                 <a
-                                    href={currentPhoto.url}
-                                    download={currentPhoto.name}
+                                    href={downloadHref}
+                                    download={currentItem.name}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
                                     className="bg-cyan-500 hover:bg-cyan-400 text-slate-950 px-3 py-2 rounded-xl text-xs font-black flex items-center gap-1.5"
                                 >
                                     <Download className="w-4 h-4" /> Download
                                 </a>
                                 <button
                                     type="button"
-                                    onClick={() => handleDeleteProjectFile(currentPhoto)}
+                                    onClick={() => handleDeleteProjectFile(currentItem)}
                                     className="bg-rose-600/80 hover:bg-rose-600 text-white p-2 rounded-xl"
-                                    title="Delete photo"
+                                    title={isCurrentVideo ? 'Delete video' : 'Delete photo'}
                                 >
                                     <Trash2 className="w-4 h-4" />
                                 </button>
@@ -5843,7 +6164,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                             </div>
                         </div>
 
-                        {/* Center Image + Prev/Next Controls */}
+                        {/* Center Image / Video Player + Prev/Next Controls */}
                         <div className="relative flex-1 flex items-center justify-center my-4 min-h-0">
                             {total > 1 && (
                                 <button
@@ -5853,18 +6174,46 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         setLightboxState(prev => prev ? { ...prev, index: (prev.index - 1 + total) % total } : null);
                                     }}
                                     className="absolute left-2 md:left-4 z-10 bg-slate-900/80 hover:bg-slate-800 text-white p-3 rounded-full border border-white/15 shadow-xl"
-                                    title="Previous photo"
+                                    title="Previous item"
                                 >
                                     <ChevronLeft className="w-6 h-6" />
                                 </button>
                             )}
 
-                            <img
-                                src={currentPhoto.url}
-                                alt={currentPhoto.name}
-                                onClick={(e) => e.stopPropagation()}
-                                className="max-h-[75vh] max-w-[90vw] object-contain rounded-2xl shadow-2xl border border-white/10"
-                            />
+                            {isCurrentVideo ? (
+                                drivePreviewUrl ? (
+                                    <div
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="w-[90vw] max-w-4xl aspect-video bg-black rounded-2xl overflow-hidden shadow-2xl border border-white/15"
+                                    >
+                                        <iframe
+                                            key={currentItem.id}
+                                            src={drivePreviewUrl}
+                                            title={currentItem.name}
+                                            allow="autoplay; fullscreen"
+                                            allowFullScreen
+                                            className="w-full h-full border-0"
+                                        />
+                                    </div>
+                                ) : (
+                                    <video
+                                        key={currentItem.id}
+                                        src={currentItem.url}
+                                        controls
+                                        playsInline
+                                        autoPlay
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="max-h-[75vh] max-w-[90vw] rounded-2xl shadow-2xl border border-white/10 bg-black"
+                                    />
+                                )
+                            ) : (
+                                <img
+                                    src={currentItem.url}
+                                    alt={currentItem.name}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="max-h-[75vh] max-w-[90vw] object-contain rounded-2xl shadow-2xl border border-white/10"
+                                />
+                            )}
 
                             {total > 1 && (
                                 <button
@@ -5874,7 +6223,7 @@ const Schedule: React.FC<ScheduleProps> = ({
                                         setLightboxState(prev => prev ? { ...prev, index: (prev.index + 1) % total } : null);
                                     }}
                                     className="absolute right-2 md:right-4 z-10 bg-slate-900/80 hover:bg-slate-800 text-white p-3 rounded-full border border-white/15 shadow-xl"
-                                    title="Next photo"
+                                    title="Next item"
                                 >
                                     <ChevronRight className="w-6 h-6" />
                                 </button>
@@ -5887,20 +6236,37 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 className="flex items-center justify-center gap-2 overflow-x-auto pb-1"
                                 onClick={(e) => e.stopPropagation()}
                             >
-                                {lightboxState.items.map((item, idx) => (
-                                    <button
-                                        key={item.id}
-                                        type="button"
-                                        onClick={() => setLightboxState(prev => prev ? { ...prev, index: idx } : null)}
-                                        className={`w-14 h-14 rounded-xl overflow-hidden border-2 transition-all shrink-0 ${
-                                            idx === lightboxState.index
-                                                ? 'border-cyan-400 scale-105 shadow-lg'
-                                                : 'border-white/15 opacity-55 hover:opacity-100'
-                                        }`}
-                                    >
-                                        <img src={item.url} alt={item.name} className="w-full h-full object-cover" />
-                                    </button>
-                                ))}
+                                {lightboxState.items.map((item, idx) => {
+                                    const itemIsVid = isVideoFileItem(item);
+                                    const itemThumb = itemIsVid
+                                        ? (item.thumbnailUrl || (item.driveFileId ? `https://drive.google.com/thumbnail?id=${item.driveFileId}&sz=w400` : ''))
+                                        : (item.thumbnailUrl || item.url);
+                                    return (
+                                        <button
+                                            key={item.id}
+                                            type="button"
+                                            onClick={() => setLightboxState(prev => prev ? { ...prev, index: idx } : null)}
+                                            className={`relative w-14 h-14 rounded-xl overflow-hidden border-2 transition-all shrink-0 bg-slate-900 ${
+                                                idx === lightboxState.index
+                                                    ? 'border-cyan-400 scale-105 shadow-lg'
+                                                    : 'border-white/15 opacity-55 hover:opacity-100'
+                                            }`}
+                                        >
+                                            {itemThumb ? (
+                                                <img src={itemThumb} alt={item.name} className="w-full h-full object-cover" />
+                                            ) : (
+                                                <div className="w-full h-full flex items-center justify-center text-violet-300">
+                                                    <Video className="w-5 h-5" />
+                                                </div>
+                                            )}
+                                            {itemIsVid && (
+                                                <div className="absolute inset-0 bg-slate-950/35 flex items-center justify-center">
+                                                    <Play className="w-4 h-4 text-white fill-current" />
+                                                </div>
+                                            )}
+                                        </button>
+                                    );
+                                })}
                             </div>
                         )}
                     </div>
