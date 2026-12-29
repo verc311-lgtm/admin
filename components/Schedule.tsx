@@ -11,9 +11,10 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { FenceSketchData } from './FenceSketchModal';
-import type { LinkedProjectContext, CADProposalImportPayload } from './QuoteGenerator';
-import { SavedProposalFull } from '../utils/savedProposals';
+import type { LinkedProjectContext, CADProposalImportPayload, ChangeOrderContext, SavedChangeOrderDraft } from './QuoteGenerator';
+import { SavedProposalFull, loadSavedProposalById } from '../utils/savedProposals';
 import { buildProposalDraftFromFenceSketch, loadLiveFenceRates, FenceRates } from '../utils/fencePricing';
+import { ProjectChangeOrder, exportChangeOrderPDF, exportRevisedContractPDF } from '../utils/changeOrderPdf';
 import {
     ProjectFileFolder,
     ProjectFileItem,
@@ -194,6 +195,7 @@ interface ProjectPMData {
         number?: string;
         date?: string;
         amount?: number;
+        originalAmount?: number;
         signed?: boolean;
         notes?: string;
         aiProposalId?: string;
@@ -227,15 +229,7 @@ interface ProjectPMData {
         files?: string[];
     }[];
     
-    changeOrders?: {
-        id: string;
-        number: string;
-        description: string;
-        price: number;
-        additionalDays: number;
-        status: 'Pending' | 'Approved' | 'Declined';
-        approvedDate?: string;
-    }[];
+    changeOrders?: ProjectChangeOrder[];
     
     invoices?: {
         id: string;
@@ -287,6 +281,8 @@ const Schedule: React.FC<ScheduleProps> = ({
     const [selectedProject, setSelectedProject] = useState<Project | null>(null);
     const [projectDetailTab, setProjectDetailTab] = useState<'Overview' | 'Site Visit' | 'Proposal' | 'Contract' | 'Files' | 'Schedule' | 'Daily Logs' | 'Change Orders' | 'Invoices'>('Overview');
     const [proposalEditorMode, setProposalEditorMode] = useState<'ai' | 'classic'>('ai');
+    const [coEditorMode, setCoEditorMode] = useState<'ai' | 'manual'>('ai');
+    const [editingChangeOrderId, setEditingChangeOrderId] = useState<string | null>(null);
     const [activeAIProposalId, setActiveAIProposalId] = useState<string | null>(null);
     const [proposalOpenNonce, setProposalOpenNonce] = useState<number>(0);
     const [cadProposalImport, setCadProposalImport] = useState<CADProposalImportPayload | null>(null);
@@ -1325,6 +1321,8 @@ const Schedule: React.FC<ScheduleProps> = ({
         setSelectedProject(project);
         setProjectDetailTab('Overview');
         setProposalEditorMode('ai');
+        setCoEditorMode('ai');
+        setEditingChangeOrderId(null);
         setActiveAIProposalId(null);
         setCadProposalImport(null);
         const pm = getPMData(project);
@@ -1747,51 +1745,269 @@ const Schedule: React.FC<ScheduleProps> = ({
         alert('Daily log added!');
     };
 
-    // Change Orders creator
+    // Helper: Original Contract Amount vs Approved Change Orders vs Revised Total
+    const getProjectContractMath = (project: Project, pm: ProjectPMData) => {
+        const allCOs: ProjectChangeOrder[] = Array.isArray(pm.changeOrders) ? pm.changeOrders : [];
+        const approvedCOs = allCOs.filter(c => c.status === 'Approved');
+        const approvedCOsTotal = approvedCOs.reduce((sum, c) => sum + (Number(c.price) || 0), 0);
+        let originalContractAmount = 0;
+        if (typeof pm.contract?.originalAmount === 'number' && pm.contract.originalAmount >= 0) {
+            originalContractAmount = pm.contract.originalAmount;
+        } else if ((project.totalAmount || 0) > 0) {
+            originalContractAmount = Math.max(0, (project.totalAmount || 0) - approvedCOsTotal);
+        } else {
+            originalContractAmount = Number(pm.contract?.amount || pm.proposal?.price || 0);
+        }
+        const revisedTotal = originalContractAmount + approvedCOsTotal;
+        return { allCOs, approvedCOs, approvedCOsTotal, originalContractAmount, revisedTotal };
+    };
+
+    // Change Orders creator (Manual Quick Form — starts as PENDING until client approves!)
     const handleAddChangeOrder = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!selectedProject || !coForm.description) return;
+        if (!selectedProject || !coForm.description.trim()) return;
         let pm = getPMData(selectedProject);
 
-        const cos = pm.changeOrders || [];
-        const coNum = `CO-${String(cos.length + 1).padStart(3, '0')}`;
-        
-        const newCO = {
+        const cos: ProjectChangeOrder[] = pm.changeOrders || [];
+        const nextNum = cos.reduce((max, c) => {
+            const m = String(c.number || '').match(/(\d+)/);
+            return m ? Math.max(max, parseInt(m[1], 10)) : max;
+        }, 0) + 1;
+        const coNum = `CO-${String(nextNum).padStart(3, '0')}`;
+
+        const newCO: ProjectChangeOrder = {
             id: Math.random().toString(36).substring(2, 9),
             number: coNum,
-            description: coForm.description,
-            price: coForm.price,
-            additionalDays: coForm.additionalDays,
-            status: 'Approved' as const, // auto-approve as per specification / mock simplicity
-            approvedDate: new Date().toISOString().split('T')[0]
+            title: `Change Order ${coNum}`,
+            description: coForm.description.trim(),
+            scopeOfWork: `- ${coForm.description.trim()}`,
+            price: Number(coForm.price) || 0,
+            additionalDays: Number(coForm.additionalDays) || 0,
+            status: 'Pending',
+            createdAt: new Date().toISOString().split('T')[0],
+            division: getProjectDivision(selectedProject)
         };
 
         pm.changeOrders = [...cos, newCO];
-        pm = logActivity(pm, `Added and approved Change Order ${coNum}: ${coForm.description} (+$${coForm.price})`);
+        pm = logActivity(pm, `Created Change Order ${coNum} (Pending Approval): ${newCO.description} (+$${newCO.price.toLocaleString('en-US')})`);
 
-        // Update totals
-        const newTotal = selectedProject.totalAmount + coForm.price;
-        const newBalance = selectedProject.balance + coForm.price;
-
-        // Also add CO proposal to files
-        const newFile = {
-            id: Math.random().toString(36).substring(2, 9),
-            name: `${coNum}_Approval_${coForm.description.replace(/\s+/g, '_').substring(0, 15)}.pdf`,
-            folder: 'Contract & CO' as const,
-            url: '#',
-            size: '42 KB',
-            date: new Date().toISOString().split('T')[0]
-        };
-        pm.files = [...(pm.files || []), newFile];
-
-        await savePMData(selectedProject.id, 'IN PROGRESS', pm, {
-            totalAmount: newTotal,
-            balance: newBalance,
-            status: 'In Progress'
-        });
-
+        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'IN PROGRESS', pm);
         setCOForm({ description: '', price: 0, additionalDays: 0 });
-        alert(`Change Order ${coNum} approved and project totals updated!`);
+    };
+
+    // Save or update Change Order created via embedded AI Estimator
+    const handleSaveChangeOrderFromAI = async (draft: SavedChangeOrderDraft) => {
+        if (!selectedProject) return;
+        let pm = getPMData(selectedProject);
+        const cos: ProjectChangeOrder[] = Array.isArray(pm.changeOrders) ? [...pm.changeOrders] : [];
+        const existingIdx = draft.id ? cos.findIndex(c => c.id === draft.id) : -1;
+        let extraFields: Partial<Project> = {};
+
+        if (existingIdx >= 0) {
+            const prevCO = cos[existingIdx];
+            const updatedCO: ProjectChangeOrder = {
+                ...prevCO,
+                title: draft.title,
+                description: draft.description,
+                scopeOfWork: draft.scopeOfWork,
+                sections: draft.sections,
+                price: draft.price,
+                additionalDays: draft.additionalDays,
+                division: draft.division
+            };
+            cos[existingIdx] = updatedCO;
+            // If this CO was already Approved and its price changed, adjust project totals cleanly by the delta
+            if (prevCO.status === 'Approved' && prevCO.price !== draft.price) {
+                const delta = draft.price - prevCO.price;
+                extraFields = {
+                    totalAmount: Math.max(0, (selectedProject.totalAmount || 0) + delta),
+                    balance: Math.max(0, (selectedProject.balance || 0) + delta)
+                };
+            }
+            pm.changeOrders = cos;
+            pm = logActivity(pm, `Updated Change Order ${updatedCO.number} via AI Estimator ($${draft.price.toLocaleString('en-US')})`);
+        } else {
+            const newCO: ProjectChangeOrder = {
+                id: Math.random().toString(36).substring(2, 9),
+                number: draft.number,
+                title: draft.title,
+                description: draft.description,
+                scopeOfWork: draft.scopeOfWork,
+                sections: draft.sections,
+                price: draft.price,
+                additionalDays: draft.additionalDays,
+                status: 'Pending',
+                createdAt: new Date().toISOString().split('T')[0],
+                division: draft.division
+            };
+            pm.changeOrders = [...cos, newCO];
+            pm = logActivity(pm, `Drafted Change Order ${newCO.number} via AI Estimator (Pending Approval: +$${draft.price.toLocaleString('en-US')})`);
+        }
+
+        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'IN PROGRESS', pm, extraFields);
+        setEditingChangeOrderId(null);
+    };
+
+    // Approve a Pending Change Order -> Marks APPROVED, adds to Contract Total & Balance, unlocks Revised Contract PDF!
+    const handleApproveChangeOrder = async (coId: string) => {
+        if (!selectedProject) return;
+        let pm = getPMData(selectedProject);
+        const cos: ProjectChangeOrder[] = Array.isArray(pm.changeOrders) ? [...pm.changeOrders] : [];
+        const target = cos.find(c => c.id === coId);
+        if (!target || target.status === 'Approved') return;
+
+        const approverName = window.prompt(
+            `Aprobar ${target.number} (+$${(Number(target.price) || 0).toLocaleString('en-US')}) y sumarlo al contrato?\n\nNombre de quien aprobó (opcional, deja vacío para "Client Approved"):`,
+            selectedProject.client || 'Client Approved'
+        );
+        if (approverName === null) return; // user cancelled
+
+        const today = new Date().toISOString().split('T')[0];
+        const { originalContractAmount, approvedCOsTotal } = getProjectContractMath(selectedProject, pm);
+        const coPrice = Number(target.price) || 0;
+        const newRevisedTotal = originalContractAmount + approvedCOsTotal + coPrice;
+        const paidSoFar = selectedProject.paidAmount || 0;
+
+        pm.contract = {
+            ...pm.contract,
+            originalAmount: originalContractAmount,
+            amount: newRevisedTotal
+        };
+        pm.changeOrders = cos.map(c =>
+            c.id === coId
+                ? {
+                    ...c,
+                    status: 'Approved' as const,
+                    approvedDate: today,
+                    approvedBy: approverName.trim() || 'Client Approved'
+                }
+                : c
+        );
+        pm = logActivity(
+            pm,
+            `APPROVED Change Order ${target.number} (+$${coPrice.toLocaleString('en-US')}) by ${approverName.trim() || 'Client Approved'} — Revised Contract Total: $${newRevisedTotal.toLocaleString('en-US')}`
+        );
+
+        const nextTotal = (selectedProject.totalAmount || 0) > 0
+            ? (selectedProject.totalAmount || 0) + coPrice
+            : newRevisedTotal;
+        const nextBalance = Math.max(0, nextTotal - paidSoFar);
+
+        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'IN PROGRESS', pm, {
+            totalAmount: nextTotal,
+            balance: nextBalance
+        });
+    };
+
+    const handleSetChangeOrderStatus = async (coId: string, newStatus: 'Pending' | 'Declined') => {
+        if (!selectedProject) return;
+        let pm = getPMData(selectedProject);
+        const cos: ProjectChangeOrder[] = Array.isArray(pm.changeOrders) ? [...pm.changeOrders] : [];
+        const target = cos.find(c => c.id === coId);
+        if (!target) return;
+
+        let extraFields: Partial<Project> = {};
+        if (target.status === 'Approved') {
+            const coPrice = Number(target.price) || 0;
+            const nextTotal = Math.max(0, (selectedProject.totalAmount || 0) - coPrice);
+            extraFields = {
+                totalAmount: nextTotal,
+                balance: Math.max(0, nextTotal - (selectedProject.paidAmount || 0))
+            };
+        }
+
+        pm.changeOrders = cos.map(c =>
+            c.id === coId
+                ? { ...c, status: newStatus, approvedDate: undefined, approvedBy: undefined }
+                : c
+        );
+        pm = logActivity(pm, `Marked Change Order ${target.number} as ${newStatus}`);
+        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'IN PROGRESS', pm, extraFields);
+    };
+
+    const handleDeleteChangeOrder = async (coId: string) => {
+        if (!selectedProject) return;
+        let pm = getPMData(selectedProject);
+        const cos: ProjectChangeOrder[] = Array.isArray(pm.changeOrders) ? [...pm.changeOrders] : [];
+        const target = cos.find(c => c.id === coId);
+        if (!target) return;
+        if (!window.confirm(`Delete Change Order ${target.number}?`)) return;
+
+        let extraFields: Partial<Project> = {};
+        if (target.status === 'Approved') {
+            const coPrice = Number(target.price) || 0;
+            const nextTotal = Math.max(0, (selectedProject.totalAmount || 0) - coPrice);
+            extraFields = {
+                totalAmount: nextTotal,
+                balance: Math.max(0, nextTotal - (selectedProject.paidAmount || 0))
+            };
+        }
+
+        pm.changeOrders = cos.filter(c => c.id !== coId);
+        pm = logActivity(pm, `Deleted Change Order ${target.number}`);
+        if (editingChangeOrderId === coId) setEditingChangeOrderId(null);
+        await savePMData(selectedProject.id, selectedProject.pipelineStage || 'IN PROGRESS', pm, extraFields);
+    };
+
+    const handleExportSingleChangeOrderPDF = (co: ProjectChangeOrder) => {
+        if (!selectedProject) return;
+        const pm = getPMData(selectedProject);
+        const { allCOs, originalContractAmount } = getProjectContractMath(selectedProject, pm);
+        const previousApprovedTotal = allCOs
+            .filter(c => c.id !== co.id && c.status === 'Approved')
+            .reduce((sum, c) => sum + (Number(c.price) || 0), 0);
+
+        exportChangeOrderPDF({
+            projectId: selectedProject.id,
+            clientName: selectedProject.client || 'Valued Client',
+            clientAddress: pm.address || selectedProject.name || '',
+            division: co.division || getProjectDivision(selectedProject),
+            contractNumber: pm.contract?.number || pm.proposal?.number || selectedProject.id,
+            originalContractAmount,
+            previousApprovedCOsTotal: previousApprovedTotal,
+            changeOrder: co
+        });
+    };
+
+    const handleExportRevisedContractPDF = async () => {
+        if (!selectedProject) return;
+        const pm = getPMData(selectedProject);
+        const { approvedCOs, originalContractAmount } = getProjectContractMath(selectedProject, pm);
+        if (approvedCOs.length === 0) {
+            alert('Aprueba al menos un Change Order primero para poder generar el Contrato Revisado (Original + Change Order).');
+            return;
+        }
+
+        let originalScope = pm.proposal?.scope || '';
+        let downPaymentEnabled = false;
+        let downPaymentPercent = 10;
+        const linkedPropId = pm.contract?.aiProposalId || pm.proposal?.aiProposalId;
+        if (linkedPropId) {
+            try {
+                const full = await loadSavedProposalById(linkedPropId);
+                if (full) {
+                    if (!originalScope && full.scopeOfWork) originalScope = full.scopeOfWork;
+                    downPaymentEnabled = Boolean(full.downPaymentEnabled);
+                    if (typeof full.downPaymentPercent === 'number') downPaymentPercent = full.downPaymentPercent;
+                }
+            } catch {}
+        }
+
+        exportRevisedContractPDF({
+            projectId: selectedProject.id,
+            clientName: selectedProject.client || 'Valued Client',
+            clientAddress: pm.address || selectedProject.name || '',
+            division: getProjectDivision(selectedProject),
+            contractNumber: pm.contract?.number || pm.proposal?.number || selectedProject.id,
+            projectTitle: pm.proposal?.title || selectedProject.name || 'Construction Contract',
+            originalContractAmount,
+            originalContractScope: originalScope,
+            approvedChangeOrders: approvedCOs,
+            downPaymentEnabled,
+            downPaymentPercent,
+            clientSignature: pm.proposal?.signature,
+            contractSignedDate: pm.contract?.date || pm.proposal?.approvedDate
+        });
     };
 
     // Invoices creator
@@ -3452,7 +3668,7 @@ const Schedule: React.FC<ScheduleProps> = ({
             {/* ── PROJECT DETAIL MODAL (THE CENTRAL VIEWPORT) ── */}
             {selectedProject && (
                 <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-2 md:p-5 overflow-y-auto">
-                    <div className={`bg-slate-50 w-full ${projectDetailTab === 'Proposal' ? 'max-w-6xl' : 'max-w-5xl'} rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[92vh] transition-all`}>
+                    <div className={`bg-slate-50 w-full ${projectDetailTab === 'Proposal' || projectDetailTab === 'Change Orders' ? 'max-w-6xl' : 'max-w-5xl'} rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[92vh] transition-all`}>
                         {/* Top Summary Bar */}
                         <div className="bg-[#0a192f] text-white p-5 md:p-6 border-b border-slate-800 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
                             <div className="space-y-1">
@@ -4927,76 +5143,325 @@ const Schedule: React.FC<ScheduleProps> = ({
                                 </div>
                             )}
 
-                            {/* CHANGE ORDERS TAB */}
-                            {projectDetailTab === 'Change Orders' && (
-                                <div className="grid md:grid-cols-3 gap-6">
-                                    <form onSubmit={handleAddChangeOrder} className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4 md:col-span-1">
-                                        <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider border-b border-slate-100 pb-2">Request Change Order (Increases Total)</h4>
-                                        
-                                        <div className="space-y-3 text-xs">
-                                            <div className="space-y-1">
-                                                <label className="text-slate-500 font-bold block">Description of Change</label>
-                                                <textarea 
-                                                    value={coForm.description}
-                                                    onChange={(e) => setCOForm(prev => ({ ...prev, description: e.target.value }))}
-                                                    className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none font-bold text-slate-700 h-20"
-                                                    placeholder="e.g. Add 10 additional linear feet of bulkhead."
-                                                />
+                            {/* CHANGE ORDERS TAB (AI ESTIMATOR + APPROVAL WORKFLOW + REVISED CONTRACT PDF) */}
+                            {projectDetailTab === 'Change Orders' && (() => {
+                                const pm = getPMData(selectedProject);
+                                const { allCOs, approvedCOs, approvedCOsTotal, originalContractAmount, revisedTotal } = getProjectContractMath(selectedProject, pm);
+                                const nextCoSeq = allCOs.reduce((max, c) => {
+                                    const m = String(c.number || '').match(/(\d+)/);
+                                    return m ? Math.max(max, parseInt(m[1], 10)) : max;
+                                }, 0) + 1;
+                                const nextCoNumber = `CO-${String(nextCoSeq).padStart(3, '0')}`;
+                                const editingCO = editingChangeOrderId ? allCOs.find(c => c.id === editingChangeOrderId) || null : null;
+                                const coContext: ChangeOrderContext = {
+                                    nextCoNumber,
+                                    originalContractAmount,
+                                    approvedCOsTotal,
+                                    editingCO
+                                };
+
+                                return (
+                                    <div className="space-y-5">
+                                        {/* Top Contract + Change Orders Financial Summary & Revised Contract PDF Generator */}
+                                        <div className="bg-[#0a192f] text-white rounded-2xl p-4 md:p-5 shadow-md border border-slate-800 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                                            <div className="grid grid-cols-3 gap-3 flex-1">
+                                                <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+                                                    <span className="text-[9px] font-black uppercase tracking-wider text-slate-400 block">Original Contract</span>
+                                                    <span className="text-base md:text-lg font-black text-cyan-300 tabular-nums">
+                                                        ${originalContractAmount.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                                                    </span>
+                                                </div>
+                                                <div className="bg-emerald-950/60 border border-emerald-500/30 rounded-xl p-3">
+                                                    <span className="text-[9px] font-black uppercase tracking-wider text-emerald-300 block">
+                                                        Approved COs ({approvedCOs.length})
+                                                    </span>
+                                                    <span className="text-base md:text-lg font-black text-emerald-400 tabular-nums">
+                                                        +${approvedCOsTotal.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                                                    </span>
+                                                </div>
+                                                <div className="bg-cyan-950/50 border border-cyan-500/30 rounded-xl p-3">
+                                                    <span className="text-[9px] font-black uppercase tracking-wider text-cyan-200 block">Revised Contract Total</span>
+                                                    <span className="text-base md:text-lg font-black text-white tabular-nums">
+                                                        ${revisedTotal.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                                                    </span>
+                                                </div>
                                             </div>
-                                            <div className="space-y-1">
-                                                <label className="text-slate-500 font-bold block">Price Modification ($)</label>
-                                                <input 
-                                                    type="number" 
-                                                    value={coForm.price}
-                                                    onChange={(e) => setCOForm(prev => ({ ...prev, price: parseFloat(e.target.value) || 0 }))}
-                                                    className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none font-bold text-slate-700" 
-                                                />
-                                            </div>
-                                            <div className="space-y-1">
-                                                <label className="text-slate-500 font-bold block">Additional Construction Days</label>
-                                                <input 
-                                                    type="number" 
-                                                    value={coForm.additionalDays}
-                                                    onChange={(e) => setCOForm(prev => ({ ...prev, additionalDays: parseInt(e.target.value) || 0 }))}
-                                                    className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none font-bold text-slate-700" 
-                                                />
+
+                                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                <button
+                                                    type="button"
+                                                    disabled={approvedCOs.length === 0}
+                                                    onClick={handleExportRevisedContractPDF}
+                                                    className="px-4 py-3 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-lg transition-all active:scale-95"
+                                                    title={approvedCOs.length === 0 ? 'Aprueba primero un Change Order para generar el Contrato Revisado (Original + CO)' : 'Genera el Contrato Original + Change Orders Aprobados en un solo PDF'}
+                                                >
+                                                    <FileText className="w-4 h-4" />
+                                                    <span>
+                                                        {approvedCOs.length > 0
+                                                            ? `Generate Revised Contract PDF (Original + ${approvedCOs.length} CO)`
+                                                            : 'Approve a CO to Generate Revised Contract'}
+                                                    </span>
+                                                </button>
                                             </div>
                                         </div>
 
-                                        <button 
-                                            type="submit" 
-                                            className="w-full bg-cyan-500 hover:bg-cyan-600 text-slate-950 p-2.5 rounded-xl text-xs font-black uppercase tracking-wider mt-2"
-                                        >
-                                            Submit & Approve CO
-                                        </button>
-                                    </form>
+                                        {/* Change Orders List (Pending -> Approve -> Generate Approved CO & Revised Contract PDF) */}
+                                        <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-3">
+                                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                                                <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider">
+                                                    Registered Change Orders ({allCOs.length})
+                                                </h4>
+                                                {editingCO && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setEditingChangeOrderId(null)}
+                                                        className="text-[11px] font-black text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-3 py-1 rounded-lg flex items-center gap-1"
+                                                    >
+                                                        <X className="w-3.5 h-3.5" /> Cancelar edición de {editingCO.number} (+ Crear nuevo {nextCoNumber})
+                                                    </button>
+                                                )}
+                                            </div>
 
-                                    <div className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4 md:col-span-2">
-                                        <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider border-b border-slate-100 pb-2">Change Orders list</h4>
-                                        <div className="space-y-3 overflow-y-auto max-h-96">
-                                            {(getPMData(selectedProject).changeOrders || []).length === 0 ? (
-                                                <span className="text-xs text-slate-400 block text-center py-12">No change orders registered.</span>
+                                            {allCOs.length === 0 ? (
+                                                <p className="text-xs text-slate-400 text-center py-6 font-medium">
+                                                    No change orders registered yet. Use the <strong>AI Estimator</strong> below to draft <strong>{nextCoNumber}</strong>.
+                                                </p>
                                             ) : (
-                                                (getPMData(selectedProject).changeOrders || []).map(co => (
-                                                    <div key={co.id} className="border border-slate-100 p-3.5 rounded-2xl text-xs flex justify-between items-center bg-slate-50">
-                                                        <div className="space-y-1">
-                                                            <div className="flex items-center gap-2">
-                                                                <span className="font-black text-slate-700">{co.number}</span>
-                                                                <span className="bg-emerald-100 text-emerald-700 text-[8px] font-black uppercase px-1.5 py-0.5 rounded">{co.status}</span>
+                                                <div className="space-y-2.5">
+                                                    {allCOs.map(co => {
+                                                        const isApproved = co.status === 'Approved';
+                                                        const isPending = co.status === 'Pending';
+                                                        return (
+                                                            <div
+                                                                key={co.id}
+                                                                className={`border rounded-2xl p-4 text-xs flex flex-col md:flex-row md:items-center justify-between gap-3 transition-all ${
+                                                                    isApproved
+                                                                        ? 'bg-emerald-50/50 border-emerald-200'
+                                                                        : isPending
+                                                                            ? 'bg-amber-50/40 border-amber-200'
+                                                                            : 'bg-slate-50 border-slate-200 opacity-75'
+                                                                }`}
+                                                            >
+                                                                <div className="space-y-1 min-w-0 flex-1">
+                                                                    <div className="flex flex-wrap items-center gap-2">
+                                                                        <span className="font-black text-sm text-[#0a192f]">{co.number}</span>
+                                                                        {isApproved ? (
+                                                                            <span className="bg-emerald-600 text-white text-[9px] font-black uppercase px-2 py-0.5 rounded-full flex items-center gap-1">
+                                                                                <CheckCircle2 className="w-3 h-3" />
+                                                                                APPROVED{co.approvedDate ? ` • ${co.approvedDate}` : ''}
+                                                                            </span>
+                                                                        ) : isPending ? (
+                                                                            <span className="bg-amber-500 text-slate-950 text-[9px] font-black uppercase px-2 py-0.5 rounded-full">
+                                                                                PENDING APPROVAL
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="bg-rose-100 text-rose-700 text-[9px] font-black uppercase px-2 py-0.5 rounded-full">
+                                                                                DECLINED
+                                                                            </span>
+                                                                        )}
+                                                                        {co.approvedBy && isApproved && (
+                                                                            <span className="text-[10px] font-bold text-emerald-700">
+                                                                                ({co.approvedBy})
+                                                                            </span>
+                                                                        )}
+                                                                        {co.additionalDays > 0 && (
+                                                                            <span className="text-[10px] font-bold text-slate-500 bg-white border border-slate-200 px-2 py-0.5 rounded-full">
+                                                                                +{co.additionalDays} Day(s)
+                                                                            </span>
+                                                                        )}
+                                                                    </div>
+                                                                    <p className="font-bold text-slate-800">{co.title || co.description}</p>
+                                                                    {co.title && co.description && co.description !== co.title && (
+                                                                        <p className="text-[11px] text-slate-500 line-clamp-2">{co.description}</p>
+                                                                    )}
+                                                                </div>
+
+                                                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                                                    <div className="text-right mr-2">
+                                                                        <span className="font-black text-base text-emerald-700 tabular-nums block">
+                                                                            +${(Number(co.price) || 0).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+                                                                        </span>
+                                                                        <span className="text-[9px] text-slate-400 font-bold block">
+                                                                            {isApproved ? 'Added to Contract' : 'Not yet in Total'}
+                                                                        </span>
+                                                                    </div>
+
+                                                                    {isPending && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => handleApproveChangeOrder(co.id)}
+                                                                            className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-sm active:scale-95"
+                                                                        >
+                                                                            <Check className="w-3.5 h-3.5" /> Approve CO
+                                                                        </button>
+                                                                    )}
+
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handleExportSingleChangeOrderPDF(co)}
+                                                                        className={`px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 border ${
+                                                                            isApproved
+                                                                                ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border-emerald-300'
+                                                                                : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200'
+                                                                        }`}
+                                                                        title={isApproved ? 'Export formal Approved Change Order PDF' : 'Export Pending Change Order Draft PDF'}
+                                                                    >
+                                                                        <Download className="w-3.5 h-3.5" />
+                                                                        {isApproved ? 'Approved CO PDF' : 'Draft CO PDF'}
+                                                                    </button>
+
+                                                                    {isApproved && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={handleExportRevisedContractPDF}
+                                                                            className="bg-[#0a192f] hover:bg-slate-800 text-cyan-400 px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-sm"
+                                                                            title="Generate Original Contract + Approved Change Order(s) PDF"
+                                                                        >
+                                                                            <FileText className="w-3.5 h-3.5" /> Contract + CO PDF
+                                                                        </button>
+                                                                    )}
+
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => {
+                                                                            setEditingChangeOrderId(co.id);
+                                                                            setCoEditorMode('ai');
+                                                                        }}
+                                                                        className="bg-white hover:bg-cyan-50 text-cyan-700 border border-slate-200 px-2.5 py-2 rounded-xl text-[10px] font-bold flex items-center gap-1"
+                                                                        title="Edit this Change Order in AI Estimator"
+                                                                    >
+                                                                        <Edit3 className="w-3.5 h-3.5" /> Edit
+                                                                    </button>
+
+                                                                    {isPending ? (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => handleSetChangeOrderStatus(co.id, 'Declined')}
+                                                                            className="bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 px-2.5 py-2 rounded-xl text-[10px] font-bold"
+                                                                            title="Mark as Declined"
+                                                                        >
+                                                                            Decline
+                                                                        </button>
+                                                                    ) : co.status === 'Declined' ? (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => handleSetChangeOrderStatus(co.id, 'Pending')}
+                                                                            className="bg-white hover:bg-amber-50 text-amber-700 border border-slate-200 px-2.5 py-2 rounded-xl text-[10px] font-bold"
+                                                                        >
+                                                                            Re-open
+                                                                        </button>
+                                                                    ) : null}
+
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handleDeleteChangeOrder(co.id)}
+                                                                        className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl"
+                                                                        title="Delete Change Order"
+                                                                    >
+                                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                                    </button>
+                                                                </div>
                                                             </div>
-                                                            <p className="text-slate-500">{co.description}</p>
-                                                        </div>
-                                                        <div className="text-right font-black shrink-0">
-                                                            <span className="text-emerald-600">+${co.price.toLocaleString()}</span>
-                                                            <span className="text-[10px] text-slate-400 block">+{co.additionalDays} Days</span>
-                                                        </div>
-                                                    </div>
-                                                ))
+                                                        );
+                                                    })}
+                                                </div>
                                             )}
                                         </div>
+
+                                        {/* Builder Mode Switcher: AI Estimator (Default) vs Quick Manual Form */}
+                                        <div className="bg-white border border-slate-200/80 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-[11px] font-black uppercase tracking-wider text-slate-500">
+                                                    Change Order Builder ({editingCO ? `Editing ${editingCO.number}` : `New ${nextCoNumber}`}):
+                                                </span>
+                                                <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setCoEditorMode('ai')}
+                                                        className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wide transition-all ${
+                                                            coEditorMode === 'ai'
+                                                                ? 'bg-[#0a192f] text-amber-300 shadow'
+                                                                : 'text-slate-500 hover:text-slate-800'
+                                                        }`}
+                                                    >
+                                                        AI Estimator (Change Order)
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setCoEditorMode('manual')}
+                                                        className={`px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wide transition-all ${
+                                                            coEditorMode === 'manual'
+                                                                ? 'bg-[#0a192f] text-white shadow'
+                                                                : 'text-slate-500 hover:text-slate-800'
+                                                        }`}
+                                                    >
+                                                        Quick Manual Form
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <span className="text-[10px] font-bold text-slate-400">
+                                                Los Change Orders se guardan como <strong>Pending</strong> hasta que presiones <strong>Approve CO</strong>.
+                                            </span>
+                                        </div>
+
+                                        {coEditorMode === 'ai' ? (
+                                            <Suspense fallback={<div className="p-8 text-center text-xs font-bold text-slate-400">Loading AI Change Order Estimator...</div>}>
+                                                <QuoteGenerator
+                                                    key={`${selectedProject.id}_co_${editingCO?.id || nextCoNumber}`}
+                                                    embeddedMode={true}
+                                                    activeDivision={getProjectDivision(selectedProject)}
+                                                    linkedProject={linkedProjectForEstimator}
+                                                    changeOrderContext={coContext}
+                                                    onSaveChangeOrder={handleSaveChangeOrderFromAI}
+                                                />
+                                            </Suspense>
+                                        ) : (
+                                            <form onSubmit={handleAddChangeOrder} className="bg-white border border-slate-100 rounded-2xl p-5 shadow-sm space-y-4 max-w-xl">
+                                                <h4 className="font-extrabold text-xs text-[#0a192f] uppercase tracking-wider border-b border-slate-100 pb-2">
+                                                    Quick Change Order Form ({nextCoNumber} — Pending Approval)
+                                                </h4>
+                                                <div className="space-y-3 text-xs">
+                                                    <div className="space-y-1">
+                                                        <label className="text-slate-500 font-bold block">Description of Change</label>
+                                                        <textarea 
+                                                            value={coForm.description}
+                                                            onChange={(e) => setCOForm(prev => ({ ...prev, description: e.target.value }))}
+                                                            className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none font-bold text-slate-700 h-20"
+                                                            placeholder="e.g. Add 10 additional linear feet of bulkhead."
+                                                        />
+                                                    </div>
+                                                    <div className="grid grid-cols-2 gap-3">
+                                                        <div className="space-y-1">
+                                                            <label className="text-slate-500 font-bold block">Price Modification ($)</label>
+                                                            <input 
+                                                                type="number" 
+                                                                value={coForm.price}
+                                                                onChange={(e) => setCOForm(prev => ({ ...prev, price: parseFloat(e.target.value) || 0 }))}
+                                                                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none font-bold text-slate-700" 
+                                                            />
+                                                        </div>
+                                                        <div className="space-y-1">
+                                                            <label className="text-slate-500 font-bold block">Additional Construction Days</label>
+                                                            <input 
+                                                                type="number" 
+                                                                value={coForm.additionalDays}
+                                                                onChange={(e) => setCOForm(prev => ({ ...prev, additionalDays: parseInt(e.target.value) || 0 }))}
+                                                                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 outline-none font-bold text-slate-700" 
+                                                            />
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                                <button 
+                                                    type="submit" 
+                                                    className="w-full bg-amber-500 hover:bg-amber-600 text-slate-950 p-2.5 rounded-xl text-xs font-black uppercase tracking-wider mt-2"
+                                                >
+                                                    Save {nextCoNumber} (Pending Approval)
+                                                </button>
+                                            </form>
+                                        )}
                                     </div>
-                                </div>
-                            )}
+                                );
+                            })()}
 
                             {/* INVOICES TAB */}
                             {projectDetailTab === 'Invoices' && (

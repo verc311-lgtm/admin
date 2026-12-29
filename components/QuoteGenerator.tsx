@@ -123,6 +123,36 @@ export interface CADProposalImportPayload {
     sketchPhotoUrl?: string;
 }
 
+export interface ChangeOrderContext {
+    nextCoNumber: string;
+    originalContractAmount: number;
+    approvedCOsTotal: number;
+    editingCO?: {
+        id: string;
+        number: string;
+        title?: string;
+        description: string;
+        scopeOfWork?: string;
+        sections?: QuoteSection[];
+        price: number;
+        additionalDays: number;
+        status: 'Pending' | 'Approved' | 'Declined';
+        division?: 'marine' | 'fencing';
+    } | null;
+}
+
+export interface SavedChangeOrderDraft {
+    id?: string;
+    number: string;
+    title: string;
+    description: string;
+    scopeOfWork: string;
+    sections: QuoteSection[];
+    price: number;
+    additionalDays: number;
+    division: 'marine' | 'fencing';
+}
+
 interface QuoteGeneratorProps {
     activeDivision?: 'marine' | 'fencing' | 'all';
     onDivisionChange?: (division: 'marine' | 'fencing') => void;
@@ -133,6 +163,8 @@ interface QuoteGeneratorProps {
     fallbackProposal?: Partial<SavedProposalFull> | null;
     openRequestNonce?: number;
     cadImportPayload?: CADProposalImportPayload | null;
+    changeOrderContext?: ChangeOrderContext | null;
+    onSaveChangeOrder?: (draft: SavedChangeOrderDraft) => Promise<void> | void;
     onProposalSaved?: (saved: SavedProposalFull) => Promise<void> | void;
     onConvertToContract?: (saved: SavedProposalFull) => Promise<void> | void;
 }
@@ -158,9 +190,12 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     fallbackProposal = null,
     openRequestNonce = 0,
     cadImportPayload = null,
+    changeOrderContext = null,
+    onSaveChangeOrder,
     onProposalSaved,
     onConvertToContract
 }) => {
+    const isChangeOrderMode = Boolean(changeOrderContext);
     const [apiKey, setApiKey] = useState(localStorage.getItem('openai_api_key') || '');
     const [showSettings, setShowSettings] = useState(false);
 
@@ -253,6 +288,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
     const [finalPriceInput, setFinalPriceInput] = useState<string>('');
     const [downPaymentEnabled, setDownPaymentEnabled] = useState<boolean>(false);
     const [downPaymentPercent, setDownPaymentPercent] = useState<number>(10);
+    const [coAdditionalDays, setCoAdditionalDays] = useState<number>(0);
     const [errorMsg, setErrorMsg] = useState('');
 
     // Keep formatted Final Price text box (with commas, e.g. 11,814) synced whenever aiEstimatedTotal changes programmatically
@@ -488,6 +524,37 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         };
 
         const hydrate = async () => {
+            // In Change Order mode, hydrate strictly from changeOrderContext (never overwrite with base proposal!)
+            if (isChangeOrderMode && changeOrderContext) {
+                if (linkedProject) {
+                    setSelectedProjectId(linkedProject.id);
+                    setClientName(linkedProject.clientName || '');
+                    setClientAddress(linkedProject.address || '');
+                    setSelectedDivision(changeOrderContext.editingCO?.division || linkedProject.division || 'marine');
+                    setCurrentType(mapProjectTypeToEstimatorType(linkedProject.projectType, changeOrderContext.editingCO?.division || linkedProject.division));
+                }
+                const editCO = changeOrderContext.editingCO;
+                if (editCO) {
+                    setProjectTitle(editCO.title || `${editCO.number} — Change Order`);
+                    setSections(Array.isArray(editCO.sections) ? editCO.sections : []);
+                    setScopeOfWork(editCO.scopeOfWork || editCO.description || '');
+                    const p = Number(editCO.price) || 0;
+                    setAiEstimatedTotal(p);
+                    setFinalPriceInput(p > 0 ? formatUSD(p) : '');
+                    setCoAdditionalDays(Number(editCO.additionalDays) || 0);
+                } else {
+                    setProjectTitle('');
+                    setSections([]);
+                    setScopeOfWork('');
+                    setAiEstimatedTotal(0);
+                    setFinalPriceInput('');
+                    setCoAdditionalDays(0);
+                }
+                setDocType('proposal');
+                setManualMode(false);
+                return;
+            }
+
             const hasPendingCadImport = Boolean(
                 cadImportPayload &&
                 cadImportPayload.nonce > 0 &&
@@ -568,7 +635,7 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
 
         hydrate();
         return () => { cancelled = true; };
-    }, [linkedProject?.id, initialProposalId, openRequestNonce]);
+    }, [linkedProject?.id, initialProposalId, openRequestNonce, isChangeOrderMode, changeOrderContext?.editingCO?.id, changeOrderContext?.nextCoNumber]);
 
     // Apply incoming CAD Sketch -> Formal Fencing Proposal payload immediately!
     useEffect(() => {
@@ -668,6 +735,40 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
         }
         setShowSavedDrawer(false);
         showToast('info', 'Started a new proposal draft. Previous proposals remain safely saved.');
+    };
+
+    const handleSaveChangeOrderDraft = async () => {
+        if (!changeOrderContext || !onSaveChangeOrder) return;
+        const effectivePrice = aiEstimatedTotal > 0 ? aiEstimatedTotal : grandTotal;
+        const effectiveTitle = (projectTitle || '').trim()
+            || (sections.length > 0 ? `Change Order: ${sections.map(s => s.type).join(' + ')}` : `Change Order ${changeOrderContext.editingCO?.number || changeOrderContext.nextCoNumber}`);
+        const summaryDesc = (aiSpecialNotes || '').trim()
+            || (sections.length > 0
+                ? sections.map(s => `${s.type}${s.dimensions ? ` (${s.dimensions})` : ''}${s.description ? ` — ${s.description}` : ''}`).join('; ')
+                : (scopeOfWork || '').split('\n').find(l => l.trim().length > 8)?.replace(/^[-•*\s]+/, '').trim() || effectiveTitle);
+
+        if (!scopeOfWork.trim() && sections.length === 0 && !summaryDesc.trim()) {
+            showToast('error', 'Agrega al menos una sección o genera el texto del Change Order antes de guardar.');
+            return;
+        }
+
+        setIsSavingProposal(true);
+        try {
+            await onSaveChangeOrder({
+                id: changeOrderContext.editingCO?.id,
+                number: changeOrderContext.editingCO?.number || changeOrderContext.nextCoNumber,
+                title: effectiveTitle,
+                description: summaryDesc,
+                scopeOfWork: scopeOfWork.trim() || summaryDesc,
+                sections,
+                price: Number(effectivePrice) || 0,
+                additionalDays: Number(coAdditionalDays) || 0,
+                division: selectedDivision
+            });
+            showToast('success', `${changeOrderContext.editingCO?.number || changeOrderContext.nextCoNumber} guardado como Pendiente de Aprobación.`);
+        } finally {
+            setIsSavingProposal(false);
+        }
     };
 
     const handleSaveCurrentProposal = async (overrides?: {
@@ -1337,6 +1438,10 @@ const QuoteGenerator: React.FC<QuoteGeneratorProps> = ({
             if (aiSpecialNotes.trim()) {
                 projectDesc += `\n--- SPECIAL ESTIMATOR INSTRUCTIONS (MAY BE IN SPANISH OR ENGLISH — TRANSLATE & INTEGRATE COHERENTLY INTO ENGLISH) ---\n`;
                 projectDesc += `${aiSpecialNotes.trim()}\n`;
+            }
+            if (isChangeOrderMode && changeOrderContext) {
+                const coNum = changeOrderContext.editingCO?.number || changeOrderContext.nextCoNumber;
+                projectDesc = `*** DOCUMENT PURPOSE: FORMAL CONSTRUCTION CHANGE ORDER (${coNum}) — ADDITION/MODIFICATION TO EXISTING CONTRACT ***\nOriginal Contract Amount: $${formatUSD(changeOrderContext.originalContractAmount)} | Additional Construction Days: ${coAdditionalDays}\nDraft a crisp, formal Change Order scope describing ONLY the added/modified work below so it attaches cleanly to the Original Contract.\n` + projectDesc;
             }
 
             const userSelectedExclusions = exclusionItems
@@ -3108,7 +3213,11 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                             <h2 className={`${embeddedMode ? 'text-base md:text-lg' : 'text-xl md:text-2xl'} font-bold text-[#0a192f]`}>
                                 {embeddedMode ? 'AI Proposal & Contract Estimator' : <>Proposal Generator <span className="text-cyan-600">PRO</span></>}
                             </h2>
-                            {activeProposalNumber ? (
+                            {isChangeOrderMode && changeOrderContext ? (
+                                <span className="text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border bg-amber-100 text-amber-900 border-amber-300">
+                                    CHANGE ORDER • {changeOrderContext.editingCO?.number || changeOrderContext.nextCoNumber}
+                                </span>
+                            ) : activeProposalNumber ? (
                                 <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${
                                     docType === 'contract'
                                         ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
@@ -3130,47 +3239,61 @@ Return ONLY the polished plain-text document ready for PDF export.`;
 
                 {/* Top Action Controls: Saved Proposals, New, Save, Convert to Contract */}
                 <div className="flex flex-wrap items-center gap-2">
-                    <button
-                        type="button"
-                        onClick={() => setShowSavedDrawer(true)}
-                        className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border border-slate-200 transition-all active:scale-95"
-                        title="Open Saved Proposals & Contracts History"
-                    >
-                        <FolderOpen className="w-4 h-4 text-amber-500" />
-                        <span>Saved ({embeddedMode && linkedProject ? projectSavedProposals.length : savedProposals.length})</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={handleStartNewProposal}
-                        className="bg-white hover:bg-slate-50 text-slate-600 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1 border border-slate-200 transition-all active:scale-95"
-                        title="Start a new proposal draft"
-                    >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">New</span>
-                    </button>
-
-                    <button
-                        type="button"
-                        onClick={() => handleSaveCurrentProposal()}
-                        disabled={isSavingProposal}
-                        className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-95"
-                    >
-                        {isSavingProposal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                        <span>{activeProposalId ? 'Update Saved' : 'Save Proposal'}</span>
-                    </button>
-
-                    {docType === 'proposal' && (
+                    {isChangeOrderMode ? (
                         <button
                             type="button"
-                            onClick={handleConvertActiveToContract}
-                            disabled={isSavingProposal || (sections.length === 0 && !scopeOfWork.trim() && !aiEstimatedTotal && !grandTotal)}
-                            className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-95"
-                            title="Client accepted? Convert this saved proposal into a formal Contract"
+                            onClick={handleSaveChangeOrderDraft}
+                            disabled={isSavingProposal}
+                            className="bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-amber-500/20 transition-all active:scale-95"
                         >
-                            <FileCheck className="w-3.5 h-3.5" />
-                            <span>Convert to Contract</span>
+                            {isSavingProposal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                            <span>{changeOrderContext?.editingCO ? 'Update Change Order' : 'Save Change Order (Pending)'}</span>
                         </button>
+                    ) : (
+                        <>
+                            <button
+                                type="button"
+                                onClick={() => setShowSavedDrawer(true)}
+                                className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border border-slate-200 transition-all active:scale-95"
+                                title="Open Saved Proposals & Contracts History"
+                            >
+                                <FolderOpen className="w-4 h-4 text-amber-500" />
+                                <span>Saved ({embeddedMode && linkedProject ? projectSavedProposals.length : savedProposals.length})</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={handleStartNewProposal}
+                                className="bg-white hover:bg-slate-50 text-slate-600 px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1 border border-slate-200 transition-all active:scale-95"
+                                title="Start a new proposal draft"
+                            >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">New</span>
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={() => handleSaveCurrentProposal()}
+                                disabled={isSavingProposal}
+                                className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-95"
+                            >
+                                {isSavingProposal ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                                <span>{activeProposalId ? 'Update Saved' : 'Save Proposal'}</span>
+                            </button>
+
+                            {docType === 'proposal' && (
+                                <button
+                                    type="button"
+                                    onClick={handleConvertActiveToContract}
+                                    disabled={isSavingProposal || (sections.length === 0 && !scopeOfWork.trim() && !aiEstimatedTotal && !grandTotal)}
+                                    className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-95"
+                                    title="Client accepted? Convert this saved proposal into a formal Contract"
+                                >
+                                    <FileCheck className="w-3.5 h-3.5" />
+                                    <span>Convert to Contract</span>
+                                </button>
+                            )}
+                        </>
                     )}
 
                     <button type="button" onClick={() => setShowSettings(!showSettings)} className="p-2 hover:bg-slate-100 rounded-lg transition-colors" title="Settings & Pricing Catalog">
@@ -3486,9 +3609,36 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                     {/* Total */}
                     <div className="bg-[#0a192f] p-8 rounded-[2rem] text-white shadow-xl relative overflow-hidden">
                         <div className="absolute top-0 right-0 w-64 h-64 bg-cyan-500/10 rounded-full blur-3xl -mr-16 -mt-16 pointer-events-none"></div>
-                        <p className="text-cyan-400 font-bold uppercase tracking-widest text-xs mb-1">Total Estimated Investment</p>
-                        <h2 className="text-5xl font-black tracking-tighter mb-2">${formatUSD(grandTotal)}</h2>
-                        <p className="text-slate-500 text-xs italic">Includes all sections & adjustments</p>
+                        {isChangeOrderMode && changeOrderContext ? (() => {
+                            const coVal = (aiEstimatedTotal > 0 ? aiEstimatedTotal : grandTotal) || 0;
+                            const revisedIfApproved = changeOrderContext.originalContractAmount + changeOrderContext.approvedCOsTotal + coVal;
+                            return (
+                                <div className="space-y-3">
+                                    <div>
+                                        <p className="text-amber-400 font-bold uppercase tracking-widest text-xs mb-1">
+                                            Change Order Amount ({changeOrderContext.editingCO?.number || changeOrderContext.nextCoNumber})
+                                        </p>
+                                        <h2 className="text-5xl font-black tracking-tighter text-white">+${formatUSD(coVal)}</h2>
+                                    </div>
+                                    <div className="grid grid-cols-2 gap-2 pt-3 border-t border-slate-800 text-[11px]">
+                                        <div className="bg-slate-900/80 rounded-xl p-2.5 border border-slate-800">
+                                            <span className="text-slate-400 font-bold uppercase text-[9px] block">Original Contract</span>
+                                            <span className="font-black text-sm text-cyan-300 tabular-nums">${formatUSD(changeOrderContext.originalContractAmount)}</span>
+                                        </div>
+                                        <div className="bg-emerald-950/60 rounded-xl p-2.5 border border-emerald-500/30">
+                                            <span className="text-emerald-300 font-bold uppercase text-[9px] block">New Revised Total</span>
+                                            <span className="font-black text-sm text-emerald-300 tabular-nums">${formatUSD(revisedIfApproved)}</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })() : (
+                            <>
+                                <p className="text-cyan-400 font-bold uppercase tracking-widest text-xs mb-1">Total Estimated Investment</p>
+                                <h2 className="text-5xl font-black tracking-tighter mb-2">${formatUSD(grandTotal)}</h2>
+                                <p className="text-slate-500 text-xs italic">Includes all sections & adjustments</p>
+                            </>
+                        )}
                     </div>
 
                     {/* Step 2 Panel */}
@@ -4063,79 +4213,109 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                 {renderPhotoSection()}
 
                                 <div className="space-y-2.5 pt-1">
-                                    {/* Save Proposal + Convert to Contract Action Row */}
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                        <button
-                                            type="button"
-                                            onClick={() => handleSaveCurrentProposal()}
-                                            disabled={isSavingProposal}
-                                            className="py-3 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-[0.99]"
-                                        >
-                                            {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                                            <span>{activeProposalId ? 'Update Saved Quote' : 'Save Proposal'}</span>
-                                        </button>
-
-                                        {docType === 'proposal' ? (
-                                            <button
-                                                type="button"
-                                                onClick={handleConvertActiveToContract}
-                                                disabled={isSavingProposal}
-                                                className="py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-[0.99]"
-                                            >
-                                                <FileCheck className="w-4 h-4" />
-                                                <span>Accepted → Convert to Contract</span>
-                                            </button>
-                                        ) : (
-                                            <div className="py-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5">
-                                                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                                                <span>Contract Active</span>
+                                    {isChangeOrderMode && changeOrderContext ? (
+                                        <>
+                                            <div>
+                                                <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Additional Construction Days</label>
+                                                <input
+                                                    type="number"
+                                                    min={0}
+                                                    value={coAdditionalDays}
+                                                    onChange={e => setCoAdditionalDays(parseInt(e.target.value, 10) || 0)}
+                                                    className="w-full bg-slate-100 border-2 border-slate-200 text-slate-800 rounded-xl px-4 py-2.5 font-black text-base focus:border-amber-400 outline-none"
+                                                />
                                             </div>
-                                        )}
-                                    </div>
-
-                                    <button 
-                                        onClick={() => generatePDF(docType, selectedDivision)} 
-                                        className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 active:scale-[0.99] text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg shadow-red-500/25 transition-all"
-                                    >
-                                        <FileText className="w-4 h-4" /> 
-                                        <span>
-                                            {docType === 'contract'
-                                                ? (selectedDivision === 'fencing' ? 'Export Fencing Contract PDF (with 10% Retainage)' : 'Export Marine Contract PDF (with 10% Retainage)')
-                                                : (selectedDivision === 'fencing' ? 'Export Fencing Proposal PDF' : 'Export Marine Proposal PDF')
-                                            }
-                                        </span>
-                                    </button>
-                                    <div className="flex justify-between items-center px-1 text-[11px]">
-                                        <span className="text-slate-400 font-medium">Switch document:</span>
-                                        <div className="flex gap-2">
-                                            {docType !== 'proposal' && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleDocTypeChange('proposal')}
-                                                    className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
-                                                >
-                                                    {selectedDivision === 'fencing' ? 'Fencing Proposal' : 'Marine Proposal'}
-                                                </button>
-                                            )}
-                                            {docType !== 'contract' && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleDocTypeChange('contract')}
-                                                    className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
-                                                >
-                                                    {selectedDivision === 'fencing' ? 'Fencing Contract' : 'Marine Contract'}
-                                                </button>
-                                            )}
-                                            <span className="text-slate-300">|</span>
                                             <button
                                                 type="button"
-                                                onClick={() => handleDivisionChange(selectedDivision === 'fencing' ? 'marine' : 'fencing')}
-                                                className="text-slate-500 hover:text-slate-700 font-bold hover:underline cursor-pointer"
+                                                onClick={handleSaveChangeOrderDraft}
+                                                disabled={isSavingProposal}
+                                                className="w-full py-3.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-50 text-slate-950 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg transition-all active:scale-[0.99]"
                                             >
-                                                Switch to {selectedDivision === 'fencing' ? 'Marine' : 'Fencing'}
+                                                {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                                <span>
+                                                    {changeOrderContext.editingCO
+                                                        ? `Update ${changeOrderContext.editingCO.number} (Pending Approval)`
+                                                        : `Save ${changeOrderContext.nextCoNumber} (Pending Approval)`}
+                                                </span>
                                             </button>
-                                        </div>
-                                    </div>
+                                        </>
+                                    ) : (
+                                        <>
+                                            {/* Save Proposal + Convert to Contract Action Row */}
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleSaveCurrentProposal()}
+                                                    disabled={isSavingProposal}
+                                                    className="py-3 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-[0.99]"
+                                                >
+                                                    {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                                    <span>{activeProposalId ? 'Update Saved Quote' : 'Save Proposal'}</span>
+                                                </button>
+
+                                                {docType === 'proposal' ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleConvertActiveToContract}
+                                                        disabled={isSavingProposal}
+                                                        className="py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-[0.99]"
+                                                    >
+                                                        <FileCheck className="w-4 h-4" />
+                                                        <span>Accepted → Convert to Contract</span>
+                                                    </button>
+                                                ) : (
+                                                    <div className="py-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5">
+                                                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                                                        <span>Contract Active</span>
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            <button 
+                                                onClick={() => generatePDF(docType, selectedDivision)} 
+                                                className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 active:scale-[0.99] text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg shadow-red-500/25 transition-all"
+                                            >
+                                                <FileText className="w-4 h-4" /> 
+                                                <span>
+                                                    {docType === 'contract'
+                                                        ? (selectedDivision === 'fencing' ? 'Export Fencing Contract PDF (with 10% Retainage)' : 'Export Marine Contract PDF (with 10% Retainage)')
+                                                        : (selectedDivision === 'fencing' ? 'Export Fencing Proposal PDF' : 'Export Marine Proposal PDF')
+                                                    }
+                                                </span>
+                                            </button>
+                                            <div className="flex justify-between items-center px-1 text-[11px]">
+                                                <span className="text-slate-400 font-medium">Switch document:</span>
+                                                <div className="flex gap-2">
+                                                    {docType !== 'proposal' && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleDocTypeChange('proposal')}
+                                                            className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
+                                                        >
+                                                            {selectedDivision === 'fencing' ? 'Fencing Proposal' : 'Marine Proposal'}
+                                                        </button>
+                                                    )}
+                                                    {docType !== 'contract' && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleDocTypeChange('contract')}
+                                                            className="text-cyan-600 hover:text-cyan-700 font-bold hover:underline cursor-pointer"
+                                                        >
+                                                            {selectedDivision === 'fencing' ? 'Fencing Contract' : 'Marine Contract'}
+                                                        </button>
+                                                    )}
+                                                    <span className="text-slate-300">|</span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDivisionChange(selectedDivision === 'fencing' ? 'marine' : 'fencing')}
+                                                        className="text-slate-500 hover:text-slate-700 font-bold hover:underline cursor-pointer"
+                                                    >
+                                                        Switch to {selectedDivision === 'fencing' ? 'Marine' : 'Fencing'}
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </>
+                                    )}
                                 </div>
                             </div>
                         ) : manualMode ? (
@@ -4218,48 +4398,79 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                 {renderPhotoSection()}
 
                                 <div className="space-y-2.5 pt-1">
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                        <button
-                                            type="button"
-                                            onClick={() => handleSaveCurrentProposal()}
-                                            disabled={isSavingProposal}
-                                            className="py-3 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-[0.99]"
-                                        >
-                                            {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                                            <span>{activeProposalId ? 'Update Saved Quote' : 'Save Proposal'}</span>
-                                        </button>
-
-                                        {docType === 'proposal' ? (
+                                    {isChangeOrderMode && changeOrderContext ? (
+                                        <>
+                                            <div>
+                                                <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Additional Construction Days</label>
+                                                <input
+                                                    type="number"
+                                                    min={0}
+                                                    value={coAdditionalDays}
+                                                    onChange={e => setCoAdditionalDays(parseInt(e.target.value, 10) || 0)}
+                                                    className="w-full bg-slate-100 border-2 border-slate-200 text-slate-800 rounded-xl px-4 py-2.5 font-black text-base focus:border-amber-400 outline-none"
+                                                />
+                                            </div>
                                             <button
                                                 type="button"
-                                                onClick={handleConvertActiveToContract}
+                                                onClick={handleSaveChangeOrderDraft}
                                                 disabled={isSavingProposal}
-                                                className="py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-[0.99]"
+                                                className="w-full py-3.5 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-50 text-slate-950 rounded-xl font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow-lg transition-all active:scale-[0.99]"
                                             >
-                                                <FileCheck className="w-4 h-4" />
-                                                <span>Accepted → Convert to Contract</span>
+                                                {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                                <span>
+                                                    {changeOrderContext.editingCO
+                                                        ? `Update ${changeOrderContext.editingCO.number} (Pending Approval)`
+                                                        : `Save ${changeOrderContext.nextCoNumber} (Pending Approval)`}
+                                                </span>
                                             </button>
-                                        ) : (
-                                            <div className="py-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5">
-                                                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                                                <span>Contract Active</span>
-                                            </div>
-                                        )}
-                                    </div>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleSaveCurrentProposal()}
+                                                    disabled={isSavingProposal}
+                                                    className="py-3 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/20 transition-all active:scale-[0.99]"
+                                                >
+                                                    {isSavingProposal ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                                    <span>{activeProposalId ? 'Update Saved Quote' : 'Save Proposal'}</span>
+                                                </button>
 
-                                    <button 
-                                        onClick={() => generatePDF(docType, selectedDivision)} 
-                                        disabled={scopeOfWork.trim().length < 10} 
-                                        className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg transition-all"
-                                    >
-                                        <FileText className="w-4 h-4" /> 
-                                        <span>
-                                            {docType === 'contract'
-                                                ? (selectedDivision === 'fencing' ? 'Export Fencing Contract PDF (with 10% Retainage)' : 'Export Marine Contract PDF (with 10% Retainage)')
-                                                : (selectedDivision === 'fencing' ? 'Export Fencing Proposal PDF' : 'Export Marine Proposal PDF')
-                                            }
-                                        </span>
-                                    </button>
+                                                {docType === 'proposal' ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleConvertActiveToContract}
+                                                        disabled={isSavingProposal}
+                                                        className="py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/20 transition-all active:scale-[0.99]"
+                                                    >
+                                                        <FileCheck className="w-4 h-4" />
+                                                        <span>Accepted → Convert to Contract</span>
+                                                    </button>
+                                                ) : (
+                                                    <div className="py-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl font-black text-xs uppercase flex items-center justify-center gap-1.5">
+                                                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                                                        <span>Contract Active</span>
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            <button 
+                                                onClick={() => generatePDF(docType, selectedDivision)} 
+                                                disabled={scopeOfWork.trim().length < 10} 
+                                                className="w-full py-3.5 bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs uppercase flex items-center justify-center gap-2 shadow-lg transition-all"
+                                            >
+                                                <FileText className="w-4 h-4" /> 
+                                                <span>
+                                                    {docType === 'contract'
+                                                        ? (selectedDivision === 'fencing' ? 'Export Fencing Contract PDF (with 10% Retainage)' : 'Export Marine Contract PDF (with 10% Retainage)')
+                                                        : (selectedDivision === 'fencing' ? 'Export Fencing Proposal PDF' : 'Export Marine Proposal PDF')
+                                                    }
+                                                </span>
+                                            </button>
+                                        </>
+                                    )}
+                                    {!isChangeOrderMode && (
                                     <div className="flex justify-between items-center px-1 text-[11px]">
                                         <span className="text-slate-400 font-medium">Switch document:</span>
                                         <div className="flex gap-2">
@@ -4293,6 +4504,7 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                             </button>
                                         </div>
                                     </div>
+                                    )}
                                 </div>
                             </div>
                         ) : (
@@ -4326,12 +4538,16 @@ Return ONLY the polished plain-text document ready for PDF export.`;
                                 {isGenerating ? <Loader2 className="w-5 h-5 animate-spin" /> : (docType === 'contract' ? (selectedDivision === 'fencing' ? <ShieldCheck className="w-5 h-5" /> : <FileCheck className="w-5 h-5" />) : (selectedDivision === 'fencing' ? <ShieldCheck className="w-5 h-5" /> : <Bot className="w-5 h-5" />))}
                                 <span>
                                     {isGenerating
-                                        ? (docType === 'contract' 
-                                            ? (selectedDivision === 'fencing' ? 'Drafting Fencing Contract...' : 'Drafting Marine Contract...') 
-                                            : (selectedDivision === 'fencing' ? 'Drafting Fencing Proposal...' : 'Drafting Marine Proposal...'))
-                                        : (docType === 'contract' 
-                                            ? (selectedDivision === 'fencing' ? 'Generate Fencing Contract with AI' : 'Generate Marine Contract with AI') 
-                                            : (selectedDivision === 'fencing' ? 'Generate Fencing Proposal with AI' : 'Generate Marine Proposal with AI'))
+                                        ? (isChangeOrderMode
+                                            ? 'Drafting Change Order with AI...'
+                                            : docType === 'contract'
+                                                ? (selectedDivision === 'fencing' ? 'Drafting Fencing Contract...' : 'Drafting Marine Contract...')
+                                                : (selectedDivision === 'fencing' ? 'Drafting Fencing Proposal...' : 'Drafting Marine Proposal...'))
+                                        : (isChangeOrderMode
+                                            ? 'Generate Change Order with AI'
+                                            : docType === 'contract'
+                                                ? (selectedDivision === 'fencing' ? 'Generate Fencing Contract with AI' : 'Generate Marine Contract with AI')
+                                                : (selectedDivision === 'fencing' ? 'Generate Fencing Proposal with AI' : 'Generate Marine Proposal with AI'))
                                     }
                                 </span>
                             </button>
